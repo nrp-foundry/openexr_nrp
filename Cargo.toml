@@ -1,7 +1,7 @@
 [package]
 name = "openexr_nrp"
 description = "OpenEXR's DWAA/DWAB and core codecs (half, RLE, ZIP, Huffman) in pure, safe no_std Rust, bit-identical to OpenEXRCore on x86-64."
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 license = "BSD-3-Clause"

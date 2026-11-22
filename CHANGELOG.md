@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0
+
+- **OpenEXRCore stateless codecs and channel subsampling.** Exposed OpenEXRCore's `half`
+  (`f16_to_f32`, `f32_to_f16` and slice helpers), `rle`, `zip` (ZIP/ZIPS byte predictor,
+  interleave and zlib), and `huf` (`compress`, `decompress` and `compress_bound`) codecs, and
+  added per-channel `x_samples` / `y_samples` subsampling (`Channel::with_subsampling`)
+  alongside `dwa::Context` (`compress_into`, `decompress_chunk`) and `dwa::DEFAULT_LEVEL`.
+
+- **`#![no_std]` and reusable contexts.** The crate is now `#![no_std]` (using `core`, `alloc`
+  and `libdeflate_nrp` 0.3), reuses `libdeflate_nrp`'s `Compressor` and zero-allocation
+  `Decompressor`, and replaces per-channel `Vec` row layouts with stack `Copy` offsets.
+
+- **Checked layout arithmetic and portable NaNs.** Validated `out.len()` upfront in
+  `dwa::decompress`, replaced unchecked layout multiplications and `f32` block rounding with
+  checked integer arithmetic, lazily allocated zero-length unpacked streams, and made `csc709`
+  NaN handling portable across architectures.
+
+- Output is unchanged, checked against OpenEXRCore on 400,000 blocks written and 400,000
+  damaged blocks read.
+
 ## 0.2.1
 
 - **Stricter lints, enforced in CI.** `Cargo.toml` turns on clippy's pedantic group for every

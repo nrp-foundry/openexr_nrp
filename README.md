@@ -35,7 +35,7 @@ blocks byte for byte as OpenEXRCore makes them on x86-64, whatever machine it ru
 
 ```toml
 [dependencies]
-openexr_nrp = "0.2"
+openexr_nrp = "0.3"
 ```
 
 ## Quick start
