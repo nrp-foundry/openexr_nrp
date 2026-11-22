@@ -1,21 +1,40 @@
-//! OpenEXR's DWAA and DWAB compressions in pure, safe Rust: a native port of OpenEXRCore's,
-//! the C core of [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) v3.5.4.
+//! OpenEXR's DWAA and DWAB compressions and core stateless codecs in pure, safe `#![no_std]`
+//! Rust: a native port of OpenEXRCore, the C core of
+//! [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) v3.5.4.
 //!
-//! [`dwa::compress`] compresses a block of an image's lines as a `.exr` file stores it, and
-//! [`dwa::decompress`] decompresses one. The blocks are OpenEXRCore's, byte for byte, as it
-//! makes them on an x86-64 machine with AVX and F16C (any from about 2011 on), whatever
-//! machine this runs on; and every block, intact or damaged, decompresses to what OpenEXRCore
-//! makes of it, or fails with the [`Error`] OpenEXRCore reports.
+//! - [`dwa`] compresses and decompresses DWAA and DWAB image blocks (including reusable
+//!   [`dwa::Context`] state, raw-chunk handling via [`dwa::decompress_chunk`], and per-channel
+//!   subsampling via [`dwa::SubsampledChannel`]). The blocks match OpenEXRCore's byte for byte
+//!   as produced on an x86-64 machine with AVX and F16C, on every target architecture; damaged
+//!   blocks decompress identically or fail with the [`Error`] OpenEXRCore reports.
+//! - [`half`] (and its root re-exports [`half_to_float`], [`float_to_half`], [`f16c_to_float`],
+//!   [`f16c_to_half`]) converts between IEEE 754 binary16 halves and `f32`.
+//! - [`rle`] implements OpenEXR's signed PackBits run-length coder (`internal_rle.c`).
+//! - [`zip`] implements OpenEXRCore's even/odd byte-split + `+128` delta predictor + zlib
+//!   level 4 block codec (`internal_zip.c`).
+//! - [`huf`] implements OpenEXR's 16-bit canonical Huffman + run-length coder (`internal_huf.c`,
+//!   used by `PIZ` and `DWAA`/`DWAB`).
 //!
-//! The rest of OpenEXR, reading and writing files and its other compressions, is not ported:
-//! [tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp) reads and writes files with
-//! these.
+//! File framing and container I/O are outside this crate's scope;
+//! [tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp) reads and writes `.exr` files
+//! using these codecs.
 
+#![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
 mod compression;
 pub mod dwa;
+pub mod half;
+pub mod huf;
+pub mod rle;
+pub mod zip;
+
+pub use half::{f16c_to_float, f16c_to_half, float_to_half, half_to_float};
 
 use core::fmt;
 
@@ -76,7 +95,20 @@ pub enum Error {
 }
 
 impl Error {
-    /// `OpenEXRCore`'s number for the error.
+    /// The [`Error`] OpenEXRCore reports as `code`: 1, 3, 4, 22 or 23.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Option<Error> {
+        match code {
+            1 => Some(Error::OutOfMemory),
+            3 => Some(Error::InvalidArgument),
+            4 => Some(Error::ArgumentOutOfRange),
+            22 => Some(Error::BadChunkLeader),
+            23 => Some(Error::CorruptChunk),
+            _ => None,
+        }
+    }
+
+    /// OpenEXRCore's number for the error.
     #[must_use]
     pub const fn code(self) -> i32 {
         match self {
@@ -101,7 +133,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// The README's examples, compiled and run as doctests.
 #[cfg(doctest)]
@@ -112,3 +144,38 @@ struct ReadmeDoctests;
 #[cfg(doctest)]
 #[doc = include_str!("../docs/guide.md")]
 struct GuideDoctests;
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use super::*;
+
+    #[test]
+    fn error_and_pixel_type_codes_round_trip() {
+        for err in [
+            Error::OutOfMemory,
+            Error::InvalidArgument,
+            Error::ArgumentOutOfRange,
+            Error::BadChunkLeader,
+            Error::CorruptChunk,
+        ] {
+            assert_eq!(Error::from_code(err.code()), Some(err));
+            assert_ne!(err.to_string(), "");
+        }
+        assert_eq!(Error::from_code(0), None);
+        assert_eq!(Error::from_code(-1), None);
+        assert_eq!(Error::from_code(99), None);
+
+        for (pt, code, bytes) in [
+            (PixelType::Uint, 0, 4),
+            (PixelType::Half, 1, 2),
+            (PixelType::Float, 2, 4),
+        ] {
+            assert_eq!(pt.code(), code);
+            assert_eq!(PixelType::from_code(code), Some(pt));
+            assert_eq!(pt.bytes(), bytes);
+        }
+        assert_eq!(PixelType::from_code(3), None);
+    }
+}

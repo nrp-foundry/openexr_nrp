@@ -1,6 +1,12 @@
-//! The Huffman coder of OpenEXR's PIZ, as OpenEXRCore has it, for the AC coefficients of
-//! DWAA and DWAB: a port of `internal_huf.c` of OpenEXR v3.5.4, with both of its decoders
-//! (the table one for streams of 128 bits or less, the fast one, on x86, for longer ones).
+//! OpenEXR's 16-bit canonical Huffman + run-length coder (`internal_huf.c` of OpenEXR v3.5.4),
+//! used by `PIZ` and by `DWAA`/`DWAB` AC coefficients.
+//!
+//! Includes both of OpenEXRCore's decoders: the fast 64-bit table/left-justified decoder for
+//! streams exceeding 128 payload bits (`FastHufDecoder`) and the classic 14-bit table decoder
+//! for shorter streams.
+
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::Error;
 
@@ -115,11 +121,28 @@ fn make_heap(frq: &[u64], first: &mut [usize], len: usize) {
     }
 }
 
+/// Reusable encoder scratch tables (~1.75 MiB once populated).
+#[derive(Default)]
+pub(crate) struct EncodeScratch {
+    freq: Vec<u64>,
+    hlink: Vec<u32>,
+    fheap: Vec<usize>,
+    scode: Vec<u64>,
+}
+
 /// `hufBuildEncTable`: the codes of the frequencies `frq`, in place, with the symbol after
 /// the last used one added for runs. The answer is the least and the most symbol used.
-fn build_enc_table(frq: &mut [u64]) -> (u32, u32) {
-    let mut hlink = vec![0u32; HUF_ENCSIZE];
-    let mut fheap = vec![0usize; HUF_ENCSIZE];
+fn build_enc_table(scratch: &mut EncodeScratch) -> (u32, u32) {
+    scratch.hlink.resize(HUF_ENCSIZE, 0);
+    scratch.fheap.resize(HUF_ENCSIZE, 0);
+    scratch.scode.clear();
+    scratch.scode.resize(HUF_ENCSIZE, 0);
+
+    let frq = &mut scratch.freq;
+    let hlink = &mut scratch.hlink;
+    let fheap = &mut scratch.fheap;
+    let scode = &mut scratch.scode;
+
     let mut nf = 0usize;
     let mut im = 0usize;
     while frq[im] == 0 {
@@ -140,16 +163,15 @@ fn build_enc_table(frq: &mut [u64]) -> (u32, u32) {
     fheap[nf] = i_max;
     nf += 1;
 
-    make_heap(frq, &mut fheap, nf);
-    let mut scode = vec![0u64; HUF_ENCSIZE];
+    make_heap(frq, fheap, nf);
     while nf > 1 {
         let mm = fheap[0];
-        pop_heap(frq, &mut fheap, nf);
+        pop_heap(frq, fheap, nf);
         nf -= 1;
         let m = fheap[0];
-        pop_heap(frq, &mut fheap, nf);
+        pop_heap(frq, fheap, nf);
         frq[m] += frq[mm];
-        push_heap(frq, &mut fheap, nf);
+        push_heap(frq, fheap, nf);
 
         let mut j = m;
         loop {
@@ -169,25 +191,25 @@ fn build_enc_table(frq: &mut [u64]) -> (u32, u32) {
             j = hlink[j] as usize;
         }
     }
-    canonical_code_table(&mut scode);
-    frq.copy_from_slice(&scode);
+    canonical_code_table(scode);
+    frq.copy_from_slice(scode);
     (im as u32, i_max as u32)
 }
 
-/// Bits written most significant first (`outputBits`), into `out` of no more than `max`.
-struct BitWriter {
-    out: Vec<u8>,
-    max: usize,
+/// Bits written most significant first (`outputBits`), appending into `out` up to `limit`.
+struct BitWriter<'a> {
+    out: &'a mut Vec<u8>,
+    limit: usize,
     c: u64,
     lc: u32,
 }
 
-impl BitWriter {
+impl BitWriter<'_> {
     fn output_bits(&mut self, n_bits: u32, bits: u64) -> Result<(), Error> {
         self.c = (self.c << n_bits) | bits;
         self.lc += n_bits;
         while self.lc >= 8 {
-            if self.out.len() >= self.max {
+            if self.out.len() >= self.limit {
                 return Err(Error::ArgumentOutOfRange);
             }
             self.lc -= 8;
@@ -221,7 +243,7 @@ impl BitWriter {
     /// The last bits, as a byte filled out with zeros.
     fn finish(&mut self) -> Result<(), Error> {
         if self.lc > 0 {
-            if self.out.len() >= self.max {
+            if self.out.len() >= self.limit {
                 return Err(Error::ArgumentOutOfRange);
             }
             self.out.push((self.c << (8 - self.lc)) as u8);
@@ -260,64 +282,106 @@ fn pack_enc_table(hcode: &[u64], mut im: u32, i_max: u32, w: &mut BitWriter) -> 
     w.finish()
 }
 
-/// `internal_huf_compress`: `raw` Huffman-coded into no more than `outsz` bytes.
-pub(super) fn compress(raw: &[u16], outsz: usize) -> Result<Vec<u8>, Error> {
+/// Compresses the 16-bit symbol slice `raw` using OpenEXR's canonical Huffman + run-length
+/// coder (`internal_huf_compress`).
+///
+/// An empty `raw` slice produces an empty `Vec<u8>`.
+///
+/// # Errors
+///
+/// [`Error::ArgumentOutOfRange`] if the encoded payload exceeds the 32-bit bit-count field of
+/// OpenEXR's 20-byte Huffman header (`u32::MAX` bits).
+#[must_use = "returns the Huffman-coded stream without modifying `raw`"]
+pub fn compress(raw: &[u16]) -> Result<Vec<u8>, Error> {
     if raw.is_empty() {
         return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut scratch = EncodeScratch::default();
+    compress_into_with_scratch(raw, usize::MAX, &mut out, &mut scratch)?;
+    Ok(out)
+}
+
+/// `internal_huf_compress`: appends the Huffman-coded stream of `raw` to `out`, writing no
+/// more than `outsz` bytes. On error, `out` is truncated back to its starting length.
+pub(crate) fn compress_into_with_scratch(
+    raw: &[u16],
+    outsz: usize,
+    out: &mut Vec<u8>,
+    scratch: &mut EncodeScratch,
+) -> Result<usize, Error> {
+    if raw.is_empty() {
+        return Ok(0);
     }
     if outsz < 20 {
         return Err(Error::InvalidArgument);
     }
-    let mut freq = vec![0u64; HUF_ENCSIZE];
+    let base = out.len();
+    let limit = base.saturating_add(outsz);
+
+    scratch.freq.clear();
+    scratch.freq.resize(HUF_ENCSIZE, 0);
     for &value in raw {
-        freq[value as usize] += 1;
+        scratch.freq[value as usize] += 1;
     }
-    let (im, i_max) = build_enc_table(&mut freq);
+    let (im, i_max) = build_enc_table(scratch);
 
-    let mut w = BitWriter {
-        out: vec![0u8; 20],
-        max: outsz,
-        c: 0,
-        lc: 0,
-    };
-    pack_enc_table(&freq, im, i_max, &mut w)?;
-    let table_length = w.out.len() - 20;
+    out.resize(base + 20, 0);
+    let encode_res = (|| -> Result<(usize, u64), Error> {
+        let mut w = BitWriter {
+            out,
+            limit,
+            c: 0,
+            lc: 0,
+        };
+        pack_enc_table(&scratch.freq, im, i_max, &mut w)?;
+        let table_length = w.out.len() - (base + 20);
 
-    // hufEncode
-    let data_start = w.out.len();
-    w.c = 0;
-    w.lc = 0;
-    let run_code = freq[i_max as usize];
-    let mut s = u32::from(raw[0]);
-    let mut cs = 0i32;
-    for &ns in &raw[1..] {
-        let ns = u32::from(ns);
-        if cs == 255 || s != ns {
-            w.send_code(freq[s as usize], cs, run_code)?;
-            cs = 0;
-            s = ns;
-        } else {
-            cs += 1;
+        // hufEncode
+        let data_start = w.out.len();
+        w.c = 0;
+        w.lc = 0;
+        let run_code = scratch.freq[i_max as usize];
+        let mut s = u32::from(raw[0]);
+        let mut cs = 0i32;
+        for &ns in &raw[1..] {
+            let ns = u32::from(ns);
+            if cs == 255 || s != ns {
+                w.send_code(scratch.freq[s as usize], cs, run_code)?;
+                cs = 0;
+                s = ns;
+            } else {
+                cs += 1;
+            }
         }
-    }
-    w.send_code(freq[s as usize], cs, run_code)?;
-    let lc = w.lc;
-    if lc != 0 {
-        if w.out.len() >= w.max {
+        w.send_code(scratch.freq[s as usize], cs, run_code)?;
+        let lc = w.lc;
+        if lc != 0 {
+            if w.out.len() >= w.limit {
+                return Err(Error::ArgumentOutOfRange);
+            }
+            w.out.push((w.c << (8 - lc)) as u8);
+        }
+        let n_bits = ((w.out.len() - data_start - usize::from(lc != 0)) * 8) as u64 + u64::from(lc);
+        if n_bits > u64::from(u32::MAX) {
             return Err(Error::ArgumentOutOfRange);
         }
-        w.out.push((w.c << (8 - lc)) as u8);
-    }
-    let n_bits = ((w.out.len() - data_start - usize::from(lc != 0)) * 8) as u64 + u64::from(lc);
-    if n_bits > u64::from(u32::MAX) {
-        return Err(Error::ArgumentOutOfRange);
-    }
-    let mut out = w.out;
-    out[0..4].copy_from_slice(&im.to_le_bytes());
-    out[4..8].copy_from_slice(&i_max.to_le_bytes());
-    out[8..12].copy_from_slice(&(table_length as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(n_bits as u32).to_le_bytes());
-    Ok(out)
+        Ok((table_length, n_bits))
+    })();
+
+    let (table_length, n_bits) = match encode_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            out.truncate(base);
+            return Err(err);
+        }
+    };
+
+    out[base..base + 4].copy_from_slice(&im.to_le_bytes());
+    out[base + 4..base + 8].copy_from_slice(&i_max.to_le_bytes());
+    out[base + 8..base + 12].copy_from_slice(&(table_length as u32).to_le_bytes());
+    out[base + 12..base + 16].copy_from_slice(&(n_bits as u32).to_le_bytes());
+    Ok(out.len() - base)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -578,6 +642,14 @@ const MAX_CODE_LEN: usize = 58;
 const TABLE_LOOKUP_BITS: u32 = 12;
 const INDEX_BIT_SHIFT: u32 = 64 - TABLE_LOOKUP_BITS;
 
+/// Reusable decoder scratch tables across blocks.
+#[derive(Default)]
+pub(crate) struct DecodeScratch {
+    fast: FastHufDecoder,
+    freq: Vec<u64>,
+    hdec: Vec<HufDec>,
+}
+
 /// `FastHufDecoder`.
 struct FastHufDecoder {
     rle_symbol: i32,
@@ -590,6 +662,23 @@ struct FastHufDecoder {
     table_symbol: Vec<i32>,
     table_code_len: Vec<u8>,
     table_min: u64,
+}
+
+impl Default for FastHufDecoder {
+    fn default() -> Self {
+        Self {
+            rle_symbol: 0,
+            num_symbols: 0,
+            min_code_length: 255,
+            max_code_length: 0,
+            id_to_symbol: Vec::new(),
+            lj_base: [0; MAX_CODE_LEN + 2],
+            lj_offset: [0; MAX_CODE_LEN + 1],
+            table_symbol: Vec::new(),
+            table_code_len: Vec::new(),
+            table_min: 0,
+        }
+    }
 }
 
 fn read64(input: &[u8], at: usize) -> u64 {
@@ -631,32 +720,33 @@ impl<'a> BitCursor<'a> {
 }
 
 impl FastHufDecoder {
-    /// `fasthuf_initialize`: the code lengths from `input` at `*at`, of `num_bytes` at most.
-    fn initialize(
+    /// `fasthuf_initialize`: populates `self` from the code lengths in `input` at `*at`, of
+    /// `num_bytes` at most.
+    fn initialize_in_place(
+        &mut self,
         input: &[u8],
         at: &mut usize,
         num_bytes: u64,
         min_symbol: u32,
         max_symbol: u32,
         rle_symbol: i32,
-    ) -> Result<FastHufDecoder, Error> {
+    ) -> Result<(), Error> {
         let mut base = [u64::MAX; MAX_CODE_LEN + 1];
         let mut offset = [0u64; MAX_CODE_LEN + 1];
         let mut code_count = [0usize; MAX_CODE_LEN + 1];
         let start = *at;
         let top_byte = start as u64 + num_bytes;
-        let mut fhd = FastHufDecoder {
-            rle_symbol,
-            num_symbols: 0,
-            min_code_length: 255,
-            max_code_length: 0,
-            id_to_symbol: vec![0; 65537],
-            lj_base: [0; MAX_CODE_LEN + 2],
-            lj_offset: [0; MAX_CODE_LEN + 1],
-            table_symbol: vec![0; 1 << TABLE_LOOKUP_BITS],
-            table_code_len: vec![0; 1 << TABLE_LOOKUP_BITS],
-            table_min: 0,
-        };
+
+        self.rle_symbol = rle_symbol;
+        self.num_symbols = 0;
+        self.min_code_length = 255;
+        self.max_code_length = 0;
+        self.id_to_symbol.resize(65537, 0);
+        self.lj_base = [0; MAX_CODE_LEN + 2];
+        self.lj_offset = [0; MAX_CODE_LEN + 1];
+        self.table_symbol.resize(1 << TABLE_LOOKUP_BITS, 0);
+        self.table_code_len.resize(1 << TABLE_LOOKUP_BITS, 0);
+        self.table_min = 0;
 
         let mut bits = BitCursor::new(input, start);
         let mut symbol = u64::from(min_symbol);
@@ -670,8 +760,8 @@ impl FastHufDecoder {
                     symbol += 1;
                     continue;
                 }
-                fhd.min_code_length = fhd.min_code_length.min(code_len as u8);
-                fhd.max_code_length = fhd.max_code_length.max(code_len as u8);
+                self.min_code_length = self.min_code_length.min(code_len as u8);
+                self.max_code_length = self.max_code_length.max(code_len as u8);
                 code_count[code_len as usize] += 1;
             } else if code_len == LONG_ZEROCODE_RUN {
                 if bits.at as u64 >= top_byte {
@@ -688,15 +778,16 @@ impl FastHufDecoder {
         }
 
         for &count in &code_count[..MAX_CODE_LEN] {
-            fhd.num_symbols = fhd.num_symbols.wrapping_add(count as u32);
+            self.num_symbols = self.num_symbols.wrapping_add(count as u32);
         }
-        if fhd.num_symbols as usize > fhd.id_to_symbol.len() {
+        if self.num_symbols as usize > self.id_to_symbol.len() {
             return Err(Error::CorruptChunk);
         }
+        self.id_to_symbol[..self.num_symbols as usize].fill(0);
 
         // Compute base - once we have the code length counts, there is a closed form
         // solution for this (in doubles, kept in `offset`).
-        let (min_len, max_len) = (fhd.min_code_length as usize, fhd.max_code_length as usize);
+        let (min_len, max_len) = (self.min_code_length as usize, self.max_code_length as usize);
         let mut count_tmp = [0f64; MAX_CODE_LEN + 1];
         for l in min_len..=max_len {
             count_tmp[l] = code_count[l] as f64 * (2i64 << (max_len - l)) as f64;
@@ -707,7 +798,9 @@ impl FastHufDecoder {
                 tmp += count;
             }
             tmp /= (2i64 << (max_len - l)) as f64;
-            base[l] = tmp.ceil() as u64;
+            // Non-negative f64 ceiling without libm (`tmp` is in `0.0..=65537.0`).
+            let trunc = tmp as u64;
+            base[l] = trunc + u64::from((trunc as f64) < tmp);
         }
 
         // Compute offset - these are the positions of the first id (not symbol) that has
@@ -733,10 +826,10 @@ impl FastHufDecoder {
                     symbol += 1;
                     continue;
                 }
-                if mapping[code_len as usize] >= u64::from(fhd.num_symbols) {
+                if mapping[code_len as usize] >= u64::from(self.num_symbols) {
                     return Err(Error::CorruptChunk);
                 }
-                fhd.id_to_symbol[mapping[code_len as usize] as usize] = symbol as u32;
+                self.id_to_symbol[mapping[code_len as usize] as usize] = symbol as u32;
                 mapping[code_len as usize] += 1;
             } else if code_len == LONG_ZEROCODE_RUN {
                 symbol += bits.read(8) + SHORTEST_LONG_RUN - 1;
@@ -746,8 +839,7 @@ impl FastHufDecoder {
             symbol += 1;
         }
         *at = bits.at;
-        fhd.build_tables(&base, &offset)?;
-        Ok(fhd)
+        self.build_tables(&base, &offset)
     }
 
     /// `FastHufDecoder_buildTables`.
@@ -956,8 +1048,27 @@ impl FastHufDecoder {
     }
 }
 
-/// `internal_huf_decompress`: `compressed` into `raw`.
-pub(super) fn decompress(compressed: &[u8], raw: &mut [u16]) -> Result<(), Error> {
+/// Decompresses the OpenEXR 16-bit Huffman stream `compressed` into `out`
+/// (`internal_huf_decompress`).
+///
+/// `out` must have the exact uncompressed symbol count of the stream.
+///
+/// # Errors
+///
+/// - [`Error::InvalidArgument`] if `compressed.len() < 20` while `out` is non-empty.
+/// - [`Error::OutOfMemory`] or [`Error::CorruptChunk`] if the header, code table or bit stream
+///   is truncated or damaged, matching OpenEXRCore's `internal_huf_decompress`.
+pub fn decompress(compressed: &[u8], out: &mut [u16]) -> Result<(), Error> {
+    let mut scratch = DecodeScratch::default();
+    decompress_with_scratch(compressed, out, &mut scratch)
+}
+
+/// `internal_huf_decompress`: `compressed` into `raw`, reusing `scratch`.
+pub(crate) fn decompress_with_scratch(
+    compressed: &[u8],
+    raw: &mut [u16],
+    scratch: &mut DecodeScratch,
+) -> Result<(), Error> {
     let n_compressed = compressed.len() as u64;
     let huf_info_block_size = 20u64;
     if n_compressed < 20 {
@@ -981,7 +1092,7 @@ pub(super) fn decompress(compressed: &[u8], raw: &mut [u16]) -> Result<(), Error
     }
 
     if n_bits > 128 {
-        let fhd = FastHufDecoder::initialize(
+        scratch.fast.initialize_in_place(
             compressed,
             &mut ptr,
             n_compressed - huf_info_block_size,
@@ -992,17 +1103,82 @@ pub(super) fn decompress(compressed: &[u8], raw: &mut [u16]) -> Result<(), Error
         if ptr as u64 + n_bytes > n_compressed {
             return Err(Error::OutOfMemory);
         }
-        fhd.decode(compressed, ptr, u64::from(n_bits), raw)
+        scratch.fast.decode(compressed, ptr, u64::from(n_bits), raw)
     } else {
-        let mut freq = vec![0u64; HUF_ENCSIZE];
-        let mut hdec = vec![HufDec::default(); HUF_DECSIZE];
+        scratch.freq.clear();
+        scratch.freq.resize(HUF_ENCSIZE, 0);
+        if scratch.hdec.len() < HUF_DECSIZE {
+            scratch.hdec = vec![HufDec::default(); HUF_DECSIZE];
+        } else {
+            for pl in &mut scratch.hdec[..HUF_DECSIZE] {
+                pl.len = 0;
+                pl.lit = 0;
+                pl.p = None;
+            }
+        }
         let mut n_left = n_compressed - 20;
         // (Its answer is not looked at.)
-        let _ = unpack_enc_table(compressed, &mut ptr, &mut n_left, im, i_max, &mut freq);
+        let _ = unpack_enc_table(
+            compressed,
+            &mut ptr,
+            &mut n_left,
+            im,
+            i_max,
+            &mut scratch.freq,
+        );
         if u64::from(n_bits) > 8 * n_left {
             return Err(Error::CorruptChunk);
         }
-        build_dec_table(&freq, im, i_max, &mut hdec)?;
-        decode(&freq, &hdec, compressed, ptr, u64::from(n_bits), i_max, raw)
+        build_dec_table(&scratch.freq, im, i_max, &mut scratch.hdec[..HUF_DECSIZE])?;
+        decode(
+            &scratch.freq,
+            &scratch.hdec[..HUF_DECSIZE],
+            compressed,
+            ptr,
+            u64::from(n_bits),
+            i_max,
+            raw,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_short_long_rle_and_full_alphabet() {
+        // Empty slice.
+        let empty = compress(&[]).unwrap();
+        assert_eq!(empty, [] as [u8; 0]);
+        decompress(&empty, &mut []).unwrap();
+        assert_eq!(
+            decompress(&empty, &mut [0u16; 1]),
+            Err(Error::InvalidArgument)
+        );
+
+        // Short stream (<= 128 bits -> table decoder) and single-symbol RLE runs (> 255).
+        let short = [0x3c00u16, 0x3c00, 0x0000, 0xff00, 0x3c00];
+        let enc_short = compress(&short).unwrap();
+        let mut dec_short = [0u16; 5];
+        decompress(&enc_short, &mut dec_short).unwrap();
+        assert_eq!(dec_short, short);
+
+        let repeated = vec![0x1234u16; 1000];
+        let enc_rep = compress(&repeated).unwrap();
+        let mut dec_rep = vec![0u16; repeated.len()];
+        decompress(&enc_rep, &mut dec_rep).unwrap();
+        assert_eq!(dec_rep, repeated);
+
+        // Full 16-bit alphabet (0..=65535 -> FastHufDecoder + deep codes > 14 bits).
+        let mut full: Vec<u16> = (0..=u16::MAX).collect();
+        // Skew frequencies to generate long codewords (> 12 and > 14 bits).
+        for s in 0..30u16 {
+            full.resize(full.len() + (1usize << (s / 2)), s);
+        }
+        let enc_full = compress(&full).unwrap();
+        let mut dec_full = vec![0u16; full.len()];
+        decompress(&enc_full, &mut dec_full).unwrap();
+        assert_eq!(dec_full, full);
     }
 }

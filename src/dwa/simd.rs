@@ -5,10 +5,8 @@
 //! the instruction gives it (the first operand's, quieted, then the second's, or the default
 //! NaN for an invalid operation).
 
-/// A NaN with its quiet bit set, as an x86 instruction passes one on.
-fn quiet(x: f32) -> f32 {
-    f32::from_bits(x.to_bits() | 0x0040_0000)
-}
+use crate::half::quiet;
+pub(super) use crate::half::{f16c_to_float, f16c_to_half, float_to_half, half_to_float};
 
 /// The NaN x86 gives for an invalid operation (infinity less infinity, zero times infinity).
 const DEFAULT_NAN: u32 = 0xffc0_0000;
@@ -51,137 +49,6 @@ pub(super) fn mul(a: f32, b: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------------------
-// Halves.
-
-/// `half_to_float` of OpenEXRCore (Imath's): exact, a NaN keeping its bits.
-#[inline]
-pub(super) fn half_to_float(h: u16) -> f32 {
-    HALF_TO_FLOAT[usize::from(h)]
-}
-
-/// Every half as a float, worked out when the crate is compiled.
-static HALF_TO_FLOAT: [f32; 65536] = {
-    let mut table = [0.0; 65536];
-    let mut h = 0;
-    while h < 65536 {
-        table[h] = f32::from_bits(half_to_float_bits(h as u16));
-        h += 1;
-    }
-    table
-};
-
-/// The bits of the float a half is.
-const fn half_to_float_bits(h: u16) -> u32 {
-    let h = h as u32;
-    let sign = (h >> 15) << 31;
-    let exp = (h >> 10) & 0x1f;
-    let mant = h & 0x3ff;
-    if exp == 0x1f {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else if exp != 0 {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    } else if mant != 0 {
-        // A denormal: shift the mantissa up to its leading one.
-        let lead = mant.ilog2(); // 0..=9
-        let shift = 10 - lead;
-        sign | ((113 - shift) << 23) | (((mant << shift) & 0x3ff) << 13)
-    } else {
-        sign
-    }
-}
-
-/// `float_to_half` of OpenEXRCore (Imath's bit shifting): rounded to nearest, ties to even, a
-/// NaN keeping the top of its payload (and a bit of it, if none of that is set).
-pub(super) fn float_to_half(f: f32) -> u16 {
-    let bits = f.to_bits();
-    let mut ui = bits & !0x8000_0000;
-    let mut ret = (bits >> 16) & 0x8000;
-
-    if ui >= 0x3880_0000 {
-        if ui >= 0x7f80_0000 {
-            ret |= 0x7c00;
-            if ui == 0x7f80_0000 {
-                return ret as u16;
-            }
-            let m = (ui & 0x7f_ffff) >> 13;
-            return (ret | m | u32::from(m == 0)) as u16;
-        }
-        if ui > 0x477f_efff {
-            return (ret | 0x7c00) as u16;
-        }
-        ui -= 0x3800_0000;
-        ui = (ui + 0x0000_0fff + ((ui >> 13) & 1)) >> 13;
-        return (ret | ui) as u16;
-    }
-
-    // zero or flush to 0
-    if ui < 0x3300_0001 {
-        return ret as u16;
-    }
-
-    // produce a denormalized half
-    let e = ui >> 23;
-    let shift = 0x7e - e;
-    let m = 0x80_0000 | (ui & 0x7f_ffff);
-    let r = m << (32 - shift);
-    ret |= m >> shift;
-    if r > 0x8000_0000 || (r == 0x8000_0000 && (ret & 1) != 0) {
-        ret += 1;
-    }
-    ret as u16
-}
-
-/// `vcvtph2ps`: exact, a NaN quieted.
-pub(super) fn f16c_to_float(h: u16) -> f32 {
-    let f = half_to_float(h);
-    if f.is_nan() { quiet(f) } else { f }
-}
-
-/// `vcvtps2ph` with rounding to nearest, ties to even: a NaN quieted and its payload's top
-/// kept.
-pub(super) fn f16c_to_half(f: f32) -> u16 {
-    let bits = f.to_bits();
-    let sign = (bits >> 16) & 0x8000;
-    let ui = bits & 0x7fff_ffff;
-    if ui > 0x7f80_0000 {
-        return (sign | 0x7e00 | ((ui >> 13) & 0x3ff)) as u16;
-    }
-    if ui == 0x7f80_0000 {
-        return (sign | 0x7c00) as u16;
-    }
-    let exp = (ui >> 23) as i32;
-    let mant = ui & 0x7f_ffff;
-    if exp >= 113 {
-        // A normal half, or past the largest.
-        let half_exp = (exp - 112) as u32;
-        let mut h = (half_exp << 10) | (mant >> 13);
-        let rest = mant & 0x1fff;
-        if rest > 0x1000 || (rest == 0x1000 && (h & 1) != 0) {
-            h += 1;
-        }
-        if h >= 0x7c00 {
-            h = 0x7c00;
-        }
-        return (sign | h) as u16;
-    }
-    if exp < 102 {
-        // Under half the smallest denormal (or exactly a power of two that small).
-        // 2^-25 is at exp 102: a tie with zero, which goes to zero (even).
-        return sign as u16;
-    }
-    // A denormal half: the value in units of 2^-24, rounded.
-    let m = mant | 0x80_0000; // the value is m * 2^(exp - 150)
-    let shift = (126 - exp) as u32; // 13 + (113 - exp), from 14 to 24
-    let mut h = m >> shift;
-    let rest = m & ((1 << shift) - 1);
-    let halfway = 1u32 << (shift - 1);
-    if rest > halfway || (rest == halfway && (h & 1) != 0) {
-        h += 1;
-    }
-    (sign | h) as u16
-}
-
-// ---------------------------------------------------------------------------------------
 // The colour conversion.
 
 /// `csc709Inverse`, for a block of one value: Y'CbCr to R'G'B'.
@@ -189,9 +56,9 @@ pub(super) fn csc709_inverse(data: &mut [[f32; 64]], idx: [usize; 3]) {
     let src0 = data[idx[0]][0];
     let src1 = data[idx[1]][0];
     let src2 = data[idx[2]][0];
-    data[idx[0]][0] = src0 + 1.5747f32 * src2;
-    data[idx[1]][0] = src0 - 0.1873f32 * src1 - 0.4682f32 * src2;
-    data[idx[2]][0] = src0 + 1.8556f32 * src1;
+    data[idx[0]][0] = add(src0, mul(1.5747f32, src2));
+    data[idx[1]][0] = sub(sub(src0, mul(0.1873f32, src1)), mul(0.4682f32, src2));
+    data[idx[2]][0] = add(src0, mul(1.8556f32, src1));
 }
 
 /// `csc709Inverse64`, the SSE2 one. (The three blocks may be one block, which a file's
@@ -224,9 +91,18 @@ pub(super) fn csc709_forward64(data: &mut [[f32; 64]], idx: [usize; 3]) {
         let src0 = data[idx[0]][i];
         let src1 = data[idx[1]][i];
         let src2 = data[idx[2]][i];
-        data[idx[0]][i] = 0.2126f32 * src0 + 0.7152f32 * src1 + 0.0722f32 * src2;
-        data[idx[1]][i] = -0.1146f32 * src0 - 0.3854f32 * src1 + 0.5000f32 * src2;
-        data[idx[2]][i] = 0.5000f32 * src0 - 0.4542f32 * src1 - 0.0458f32 * src2;
+        data[idx[0]][i] = add(
+            add(mul(0.2126f32, src0), mul(0.7152f32, src1)),
+            mul(0.0722f32, src2),
+        );
+        data[idx[1]][i] = add(
+            sub(mul(-0.1146f32, src0), mul(0.3854f32, src1)),
+            mul(0.5000f32, src2),
+        );
+        data[idx[2]][i] = sub(
+            sub(mul(0.5000f32, src0), mul(0.4542f32, src1)),
+            mul(0.0458f32, src2),
+        );
     }
 }
 
@@ -468,7 +344,7 @@ pub(super) fn dct_forward8x8(data: &mut [f32; 64]) {
     for _ in 0..2 {
         let mut t = [0f32; 64];
         for x in 0..8 {
-            let column: [f32; 8] = std::array::from_fn(|y| data[y * 8 + x]);
+            let column: [f32; 8] = core::array::from_fn(|y| data[y * 8 + x]);
             let out = fdct_column(column);
             for (y, &value) in out.iter().enumerate() {
                 // (Written transposed.)
@@ -484,31 +360,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn halves_are_converted_as_openexrcore_converts_them() {
-        // FNV-1a of every half as a float, and of a sweep of floats as halves, from a
-        // build of OpenEXRCore (and of the F16C instructions).
-        let mut hash = 14_695_981_039_346_656_037_u64;
-        let mut fnv = |bytes: &[u8]| {
-            for &b in bytes {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(1_099_511_628_211);
-            }
-        };
-        for h in 0..=u16::MAX {
-            fnv(&half_to_float(h).to_bits().to_le_bytes());
-        }
-        assert_eq!(hash, 0xb065_9868_ec05_3145);
-        let mut hash = 14_695_981_039_346_656_037_u64;
-        let mut fnv = |bytes: &[u8]| {
-            for &b in bytes {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(1_099_511_628_211);
-            }
-        };
-        for h in 0..=u16::MAX {
-            fnv(&f16c_to_float(h).to_bits().to_le_bytes());
-        }
-        assert_eq!(hash, 0x5d79_f1b0_86f3_0345);
+    fn csc709_nan_propagation_follows_x86_operand_order() {
+        let nan_a = f32::from_bits(0x7f81_2345); // signalling NaN payload A
+        let nan_b = f32::from_bits(0x7f86_789a); // signalling NaN payload B
+        let nan_c = f32::from_bits(0x7f8b_cdef); // signalling NaN payload C
+
+        let mut inv = [[0.0f32; 64]; 3];
+        inv[0][0] = nan_a;
+        inv[1][0] = nan_b;
+        inv[2][0] = nan_c;
+        csc709_inverse(&mut inv, [0, 1, 2]);
+        // First source `src0` (`nan_a`) wins and is quieted in all three outputs.
+        let expected_a = 0x7fc1_2345_u32;
+        assert_eq!(inv[0][0].to_bits(), expected_a);
+        assert_eq!(inv[1][0].to_bits(), expected_a);
+        assert_eq!(inv[2][0].to_bits(), expected_a);
+
+        // When src0 is finite and src1, src2 are NaN:
+        // R = src0 + 1.5747 * src2 -> quiet(nan_c)
+        // G = src0 - 0.1873 * src1 - 0.4682 * src2 -> quiet(nan_b)
+        // B = src0 + 1.8556 * src1 -> quiet(nan_b)
+        let mut inv2 = [[1.0f32; 64]; 3];
+        inv2[1][0] = nan_b;
+        inv2[2][0] = nan_c;
+        csc709_inverse(&mut inv2, [0, 1, 2]);
+        assert_eq!(inv2[0][0].to_bits(), 0x7fcb_cdef);
+        assert_eq!(inv2[1][0].to_bits(), 0x7fc6_789a);
+        assert_eq!(inv2[2][0].to_bits(), 0x7fc6_789a);
+
+        // Forward CSC with finite src0, NaN src1, NaN src2 -> src1 is first NaN in left-to-right sum.
+        let mut fwd = [[1.0f32; 64]; 3];
+        fwd[1][0] = nan_b;
+        fwd[2][0] = nan_c;
+        csc709_forward64(&mut fwd, [0, 1, 2]);
+        assert_eq!(fwd[0][0].to_bits(), 0x7fc6_789a);
+        assert_eq!(fwd[1][0].to_bits(), 0x7fc6_789a);
+        assert_eq!(fwd[2][0].to_bits(), 0x7fc6_789a);
+
+        // Invalid operation (inf - inf) produces x86 DEFAULT_NAN (0xffc0_0000).
+        let mut inf_block = [[f32::INFINITY; 64]; 3];
+        csc709_forward64(&mut inf_block, [0, 1, 2]);
+        assert_eq!(inf_block[1][0].to_bits(), DEFAULT_NAN);
+        assert_eq!(inf_block[2][0].to_bits(), DEFAULT_NAN);
     }
 
     #[test]

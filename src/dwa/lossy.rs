@@ -1,14 +1,17 @@
 //! The lossy DCT coding of DWAA and DWAB: `LossyDctEncoder` (`internal_dwa_encoder.h`) and
 //! `LossyDctDecoder` (`internal_dwa_decoder.h`) of OpenEXRCore.
 
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
 use super::simd::{
     INV_REMAP, convert_float_to_half64, csc709_forward64, csc709_inverse, csc709_inverse64,
     dct_forward8x8, dct_inverse8x8, dct_inverse8x8_dc_only, float_to_half, from_half_zig_zag,
     half_to_float,
 };
-use super::{to_linear, to_nonlinear};
+use super::{RowOffsets, to_linear, to_nonlinear};
 use crate::{Error, PixelType};
-use core::cmp::Ordering;
 
 // ---------------------------------------------------------------------------------------
 // Quantization.
@@ -425,8 +428,9 @@ fn rle_ac(block: &[u16; 64], out: &mut Vec<u16>) {
 // ---------------------------------------------------------------------------------------
 
 /// A channel's lines in the block, for the encoder: where each starts, and their type.
-pub(super) struct Source {
-    pub rows: Vec<usize>,
+#[derive(Clone, Copy)]
+pub(super) struct Source<'a> {
+    pub rows: RowOffsets<'a>,
     pub pixel_type: PixelType,
 }
 
@@ -438,6 +442,13 @@ pub(super) struct Coefficients {
     pub dc: Vec<u16>,
 }
 
+impl Coefficients {
+    pub(super) fn clear(&mut self) {
+        self.ac.clear();
+        self.dc.clear();
+    }
+}
+
 /// `LossyDctEncoder_execute`: one channel, or three (red, green and blue, converted to
 /// Y'CbCr), of `raw` coded, their coefficients added to `out`. `nonlinear` is whether the
 /// values go through `toNonlinear` first.
@@ -445,7 +456,7 @@ pub(super) struct Coefficients {
 #[allow(clippy::too_many_lines)]
 pub(super) fn encode(
     raw: &[u8],
-    sources: &[Source],
+    sources: &[Source<'_>],
     quant_base_error: f32,
     nonlinear: bool,
     width: usize,
@@ -471,15 +482,15 @@ pub(super) fn encode(
     }
 
     let num_comp = sources.len();
-    let num_blocks_x = ((width as f32) / 8.0).ceil() as usize;
-    let num_blocks_y = ((height as f32) / 8.0).ceil() as usize;
+    let num_blocks_x = width.div_ceil(8);
+    let num_blocks_y = height.div_ceil(8);
 
     // The values as halves; floats clamped to the halves' range first.
     let halves: Vec<Vec<u16>> = sources
         .iter()
         .map(|source| {
             let mut halves = Vec::with_capacity(width * height);
-            for &row in &source.rows {
+            for row in source.rows {
                 for x in 0..width {
                     if source.pixel_type == PixelType::Float {
                         let at = row + 4 * x;
@@ -569,10 +580,11 @@ pub(super) fn encode(
 // ---------------------------------------------------------------------------------------
 
 /// A channel's lines in the block, for the decoder.
-pub(super) struct Target {
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
     /// The channel's index (three targets may be the same channel).
     pub channel: usize,
-    pub rows: Vec<usize>,
+    pub rows: RowOffsets<'a>,
     pub pixel_type: PixelType,
 }
 
@@ -589,9 +601,11 @@ pub(super) struct Packed<'a> {
 
 /// `LossyDctDecoder`, with the per-channel blocks (`_dctData`, `_halfZigData`) of every
 /// channel of the block.
+#[derive(Default)]
 pub(super) struct Decoder {
     dct: Vec<[f32; 64]>,
     half_zig: Vec<[u16; 64]>,
+    row_block: Vec<u16>,
     /// How many AC and DC values the current decode has taken (`_packedAcCount`,
     /// `_packedDcCount`).
     ac_count: usize,
@@ -599,13 +613,13 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn new(channels: usize) -> Decoder {
-        Decoder {
-            dct: vec![[0f32; 64]; channels],
-            half_zig: vec![[0u16; 64]; channels],
-            ac_count: 0,
-            dc_count: 0,
-        }
+    pub(super) fn prepare(&mut self, channels: usize) {
+        self.dct.clear();
+        self.dct.resize(channels, [0f32; 64]);
+        self.half_zig.clear();
+        self.half_zig.resize(channels, [0u16; 64]);
+        self.ac_count = 0;
+        self.dc_count = 0;
     }
 
     /// `LossyDctDecoder_unRleAc`: the AC values of a block from `packed_ac[*at..end]`, and
@@ -652,7 +666,7 @@ impl Decoder {
     pub(super) fn decode(
         &mut self,
         out: &mut [u8],
-        targets: &[Target],
+        targets: &[Target<'_>],
         packed: &mut Packed,
         linear: bool,
         width: usize,
@@ -673,7 +687,7 @@ impl Decoder {
     fn decode_into(
         &mut self,
         out: &mut [u8],
-        targets: &[Target],
+        targets: &[Target<'_>],
         packed: &Packed,
         linear: bool,
         width: usize,
@@ -693,10 +707,12 @@ impl Decoder {
         }
 
         let block_row = num_blocks_x * 64;
-        let mut row_block = vec![0u16; num_comp * block_row];
-        let mut curr_dc: Vec<usize> = (0..num_comp)
-            .map(|comp| dc_at + comp * num_blocks_x * num_blocks_y)
-            .collect();
+        self.row_block.clear();
+        self.row_block.resize(num_comp * block_row, 0);
+        let mut curr_dc = [0usize; 3];
+        for (comp, slot) in curr_dc.iter_mut().enumerate().take(num_comp) {
+            *slot = dc_at + comp * num_blocks_x * num_blocks_y;
+        }
         let mut curr_ac = ac_at;
         let ac_end = ac_at as u64 + rem_ac;
 
@@ -757,7 +773,7 @@ impl Decoder {
                 }
 
                 for (comp, target) in targets.iter().enumerate() {
-                    let dst = &mut row_block
+                    let dst = &mut self.row_block
                         [comp * block_row + blockx * 64..comp * block_row + blockx * 64 + 64];
                     if block_is_constant {
                         dst.fill(float_to_half(self.dct[target.channel][0]));
@@ -772,13 +788,13 @@ impl Decoder {
                 let convert = |v: u16| if linear { to_linear(v) } else { v };
                 let top = 8 * blocky;
                 // (`y` is the line within the row of blocks.)
-                for (y, &row) in target.rows[top..top + max_y].iter().enumerate() {
+                for (y, row) in target.rows.slice(top, max_y).into_iter().enumerate() {
                     for blockx in 0..num_full_blocks_x {
                         let src = comp * block_row + blockx * 64 + y * 8;
                         for x in 0..8 {
                             let at = row + 2 * (8 * blockx + x);
                             out[at..at + 2]
-                                .copy_from_slice(&convert(row_block[src + x]).to_le_bytes());
+                                .copy_from_slice(&convert(self.row_block[src + x]).to_le_bytes());
                         }
                     }
                     if num_full_blocks_x != num_blocks_x {
@@ -786,7 +802,7 @@ impl Decoder {
                         for x in 0..max_x {
                             let at = row + 2 * (8 * num_full_blocks_x + x);
                             out[at..at + 2]
-                                .copy_from_slice(&convert(row_block[src + x]).to_le_bytes());
+                                .copy_from_slice(&convert(self.row_block[src + x]).to_le_bytes());
                         }
                     }
                 }
@@ -798,7 +814,7 @@ impl Decoder {
             if target.pixel_type != PixelType::Float {
                 continue;
             }
-            for &row in &target.rows[..height] {
+            for row in target.rows.slice(0, height) {
                 for x in (0..width).rev() {
                     let h = u16::from_le_bytes([out[row + 2 * x], out[row + 2 * x + 1]]);
                     let f = half_to_float(h);

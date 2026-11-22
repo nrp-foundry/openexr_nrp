@@ -1,8 +1,11 @@
 //! zlib streams as OpenEXRCore makes and reads them (`compression.c` of OpenEXR v3.5.4), with
 //! the libdeflate it comes with ([`libdeflate_nrp`]).
 
+use alloc::vec::Vec;
+
+use libdeflate_nrp::{Compressor, Decompressor, Level};
+
 use crate::Error;
-use libdeflate_nrp::Level;
 
 /// `exr_compress_max_buffer_size`: the room `exr_compress_buffer` is given, which is also
 /// enough for OpenEXRCore's Huffman coder's spare memory.
@@ -34,17 +37,51 @@ pub(crate) fn compress_buffer(level: Level, input: &[u8]) -> Vec<u8> {
     libdeflate_nrp::zlib_compress(input, level)
 }
 
+/// Appends `input` as a zlib stream at `level` to `out`, lazily initializing and reusing
+/// `compressor` across streams so multi-stream codecs do not reallocate matchfinder buffers.
+pub(crate) fn compress_append(
+    compressor: &mut Option<Compressor>,
+    level: Level,
+    input: &[u8],
+    out: &mut Vec<u8>,
+) -> usize {
+    let comp = match compressor {
+        Some(c) => {
+            if c.level() != level {
+                c.set_level(level);
+            }
+            c
+        }
+        None => compressor.insert(Compressor::new(level)),
+    };
+    let start = out.len();
+    let bound = libdeflate_nrp::zlib_compress_bound(input.len());
+    out.resize(start + bound, 0);
+    let written = comp
+        .zlib_compress_into(input, &mut out[start..start + bound])
+        .expect("zlib_compress_bound fits any input");
+    out.truncate(start + written);
+    written
+}
+
 /// The level OpenEXRCore compresses at unless a file says otherwise: libdeflate's 4.
-pub(crate) const DEFAULT_LEVEL: Level = match Level::new(4) {
-    Some(level) => level,
-    None => unreachable!(),
-};
+pub(crate) const DEFAULT_LEVEL: Level = Level::L4;
 
 /// `exr_uncompress_buffer`: the zlib stream `input` into the start of `out`, the bytes made,
 /// or why not: [`Error::CorruptChunk`] for a stream that is not one or does not end where
 /// `input` does, [`Error::OutOfMemory`] for one that makes more than `out` takes.
 pub(crate) fn uncompress_buffer(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-    match libdeflate_nrp::zlib_decompress(input, out) {
+    let mut decompressor = Decompressor::new();
+    uncompress_with(&mut decompressor, input, out)
+}
+
+/// `exr_uncompress_buffer` reusing `decompressor`.
+pub(crate) fn uncompress_with(
+    decompressor: &mut Decompressor,
+    input: &[u8],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    match decompressor.zlib_decompress(input, out) {
         Ok(result) if result.bytes_read == input.len() => Ok(result.bytes_written),
         Ok(_) | Err(libdeflate_nrp::Error::BadData) => Err(Error::CorruptChunk),
         Err(libdeflate_nrp::Error::InsufficientSpace) => Err(Error::OutOfMemory),
@@ -53,14 +90,27 @@ pub(crate) fn uncompress_buffer(input: &[u8], out: &mut [u8]) -> Result<usize, E
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     #[test]
-    fn levels_and_refusals() {
+    fn levels_reusable_compressor_and_refusals() {
         let data = b"OpenEXR, OpenEXR, OpenEXR, and again OpenEXR".repeat(50);
-        let stream = compress_buffer(Level::BEST, &data);
+        let stream = compress_buffer(Level::L9, &data);
         assert!(stream.len() <= compress_max_buffer_size(data.len()));
         assert_ne!(compress_buffer(DEFAULT_LEVEL, &data), stream);
+
+        let mut reusable = None;
+        let mut combined = Vec::new();
+        let w9 = compress_append(&mut reusable, Level::L9, &data, &mut combined);
+        assert_eq!(&combined[..w9], stream.as_slice());
+        let w4 = compress_append(&mut reusable, DEFAULT_LEVEL, &data, &mut combined);
+        assert_eq!(
+            &combined[w9..w9 + w4],
+            compress_buffer(DEFAULT_LEVEL, &data).as_slice()
+        );
+
         let mut out = vec![0u8; data.len()];
         assert_eq!(uncompress_buffer(&stream, &mut out), Ok(data.len()));
         assert_eq!(out, data);

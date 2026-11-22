@@ -1,36 +1,45 @@
 //! DWAA and DWAB, DreamWorks Animation's lossy compressions for `.exr` files, a block at a
-//! time: a port of OpenEXRCore's (`internal_dwa*.{c,h}` of OpenEXR v3.5.4). [`compress`]
-//! compresses a block of an image's lines as a file stores it, and [`decompress`]
-//! decompresses one, or reports the [`Error`] OpenEXRCore gives ([`Error::CorruptChunk`] for
-//! most damage).
+//! time: a port of OpenEXRCore's (`internal_dwa*.{c,h}` of OpenEXR v3.5.4).
 //!
-//! A block is its lines one after the other, each with its channels one after the other (in
-//! the order of their names, as a file has them), as little-endian halves, floats and 32-bit
-//! integers. A channel's name decides what is done with it: the red, green and blue of a
-//! layer (`R`, `G` and `B`, or `diffuse.R` and so on) are converted to Y'CbCr together and
-//! coded by a lossy DCT, as is a `Y`, `BY` or `RY`; an `A` is kept whole by RLE; anything else
-//! is kept whole by ZIP. DWAA's blocks are of 32 lines, DWAB's of 256; they are otherwise the
-//! same, but that OpenEXR compresses the AC coefficients of a tile of DWAA with ZIP and every
-//! other block's by Huffman coding.
+//! - [`compress`] compresses a block of an image's lines as a `.exr` file stores it (at
+//!   [`DEFAULT_LEVEL`] = `45.0` unless overridden). When a block does not shrink, [`compress`]
+//!   returns `raw` unchanged (`packed.len() == raw.len()`), matching OpenEXR's uncompressed
+//!   chunk fallback.
+//! - [`decompress`] decodes a DWA-encoded stream into `out`, or reports the [`Error`]
+//!   OpenEXRCore gives ([`Error::CorruptChunk`] for most damage).
+//! - [`decompress_chunk`] handles both compressed DWA chunks and uncompressed fallback chunks
+//!   (`data.len() == out.len()`).
+//! - [`Context`] reuses [`libdeflate_nrp`] and Huffman scratch buffers across scanline or tile
+//!   blocks (`compress_into`, `decompress_chunk`).
+//! - [`SubsampledChannel`], [`compress_subsampled`], [`decompress_subsampled`], and
+//!   [`decompress_subsampled_chunk`] support per-channel horizontal and vertical subsampling
+//!   (`x_samples`, `y_samples`).
 //!
 //! The blocks and pixels are those of OpenEXRCore on an x86-64 machine with AVX and F16C (any
 //! from about 2011 on), whatever machine this runs on: its arithmetic there is in `simd.rs`,
 //! and its lookup tables, which it makes with the C library's `powf` and `logf`, are those
-//! glibc makes (`to_linear.bin`, `to_nonlinear.bin`). OpenEXRCore's own blocks differ on
-//! other machines. The ZIP of the blocks is libdeflate's, as OpenEXRCore asks for it
-//! ([`libdeflate_nrp`]), and the Huffman coding that of PIZ as OpenEXRCore has it (`huf.rs`).
-//!
-//! Every channel is taken to be sampled at every pixel.
+//! glibc makes (`to_linear.bin`, `to_nonlinear.bin`).
 
-mod huf;
 mod lossy;
 mod simd;
 
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use libdeflate_nrp::{Compressor, Decompressor, Level};
+
 use crate::compression::{
-    DEFAULT_LEVEL, compress_buffer, compress_max_buffer_size, uncompress_buffer,
+    DEFAULT_LEVEL as DEFAULT_ZLIB_LEVEL, compress_append, compress_max_buffer_size, uncompress_with,
 };
+use crate::huf;
 use crate::{Error, PixelType};
-use libdeflate_nrp::Level;
+
+/// OpenEXR's default `dwaCompressionLevel` (`45.0`).
+pub const DEFAULT_LEVEL: f32 = 45.0;
+
+/// Maximum valid OpenEXR block dimension (`i32::MAX as usize`).
+const MAX_DIM: usize = i32::MAX as usize;
 
 /// A table of a half for each half, from its little-endian bytes.
 // (Run only at compile time, to build the two tables, so its large array is no burden.)
@@ -57,22 +66,112 @@ fn to_nonlinear(h: u16) -> u16 {
     TO_NONLINEAR[usize::from(h)]
 }
 
-/// A channel of the block.
+/// A full-resolution (`1 × 1` sampled) channel of the block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Channel<'a> {
     /// The channel's name, which decides how it is compressed.
     pub name: &'a str,
     /// The type of its values.
     pub pixel_type: PixelType,
-    /// Whether the file marks the channel's values as perceptually linear (`pLinear`): a
-    /// lossy channel's values are then compressed as they are, and not converted to a
-    /// perceptual scale first.
+    /// Whether the file marks the channel's values as perceptually linear (`pLinear`).
+    ///
+    /// Standalone lossy DCT channels (`Y`, `BY`, `RY`, or an isolated `R`, `G` or `B` without
+    /// a complete `R`/`G`/`B` triplet in the same layer) skip the perceptual scale conversion
+    /// when `linear` is `true`. Note that OpenEXRCore **always** applies the perceptual scale
+    /// to `R`, `G` and `B` channels compressed together as Y'CbCr, ignoring `linear` on them.
     pub linear: bool,
 }
 
-impl Channel<'_> {
+impl<'a> Channel<'a> {
+    /// Pairs this channel with horizontal and vertical subsampling intervals (`x_samples` and
+    /// `y_samples`, each at least `1`) for [`compress_subsampled`] and
+    /// [`decompress_subsampled`].
+    #[must_use]
+    pub const fn with_sampling(self, x_samples: usize, y_samples: usize) -> SubsampledChannel<'a> {
+        SubsampledChannel {
+            name: self.name,
+            pixel_type: self.pixel_type,
+            linear: self.linear,
+            x_samples,
+            y_samples,
+        }
+    }
+}
+
+/// A channel of the block with per-channel horizontal and vertical subsampling intervals
+/// (`xSampling` and `ySampling` of an OpenEXR channel header).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubsampledChannel<'a> {
+    /// The channel's name, which decides how it is compressed.
+    pub name: &'a str,
+    /// The type of its values.
+    pub pixel_type: PixelType,
+    /// Whether the file marks the channel's values as perceptually linear (`pLinear`).
+    ///
+    /// As on [`Channel::linear`](field@Channel::linear), this affects standalone lossy DCT
+    /// channels (`Y`, `BY`, `RY`, or an isolated `R`/`G`/`B`); matched `R`/`G`/`B` triplets
+    /// sharing the same sampling rates always use the perceptual scale during Y'CbCr
+    /// conversion.
+    pub linear: bool,
+    /// Horizontal sampling interval (`1..=i32::MAX`): `width.div_ceil(x_samples)` samples per
+    /// sampled line.
+    pub x_samples: usize,
+    /// Vertical sampling interval (`1..=i32::MAX`): a line `y` in `0..lines` includes this
+    /// channel when `y % y_samples == 0` (`lines.div_ceil(y_samples)` lines in the block).
+    pub y_samples: usize,
+}
+
+impl<'a> From<Channel<'a>> for SubsampledChannel<'a> {
+    fn from(channel: Channel<'a>) -> Self {
+        channel.with_sampling(1, 1)
+    }
+}
+
+trait ChannelSpec {
+    fn name(&self) -> &str;
+    fn pixel_type(&self) -> PixelType;
+    fn linear(&self) -> bool;
+    fn x_samples(&self) -> usize;
+    fn y_samples(&self) -> usize;
+
     fn bytes_per_element(&self) -> usize {
-        self.pixel_type.bytes()
+        self.pixel_type().bytes()
+    }
+}
+
+impl ChannelSpec for Channel<'_> {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn pixel_type(&self) -> PixelType {
+        self.pixel_type
+    }
+    fn linear(&self) -> bool {
+        self.linear
+    }
+    fn x_samples(&self) -> usize {
+        1
+    }
+    fn y_samples(&self) -> usize {
+        1
+    }
+}
+
+impl ChannelSpec for SubsampledChannel<'_> {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn pixel_type(&self) -> PixelType {
+        self.pixel_type
+    }
+    fn linear(&self) -> bool {
+        self.linear
+    }
+    fn x_samples(&self) -> usize {
+        self.x_samples
+    }
+    fn y_samples(&self) -> usize {
+        self.y_samples
     }
 }
 
@@ -269,12 +368,12 @@ struct Layout {
     planar_at: Vec<usize>,
 }
 
-fn classify(channels: &[Channel], rules: &[Rule]) -> (Vec<Scheme>, Vec<[usize; 3]>) {
+fn classify<C: ChannelSpec>(channels: &[C], rules: &[Rule]) -> (Vec<Scheme>, Vec<[usize; 3]>) {
     let mut compression = vec![Scheme::Unknown; channels.len()];
     // (prefix, the channels of each of its colours)
     let mut prefix_map: Vec<(&[u8], [Option<usize>; 3])> = Vec::new();
     for (c, channel) in channels.iter().enumerate() {
-        let name = channel.name.as_bytes();
+        let name = channel.name().as_bytes();
         let suffix = find_suffix(name);
         let prefix = &name[..name.len() - suffix.len()];
         let at = if let Some(at) = prefix_map.iter().position(|(p, _)| *p == prefix) {
@@ -284,7 +383,7 @@ fn classify(channels: &[Channel], rules: &[Rule]) -> (Vec<Scheme>, Vec<[usize; 3
             prefix_map.len() - 1
         };
         for rule in rules {
-            if rule_matches(rule, suffix, channel.pixel_type) {
+            if rule_matches(rule, suffix, channel.pixel_type()) {
                 compression[c] = rule.scheme;
                 if let Some(idx) = rule.csc_idx {
                     prefix_map[at].1[idx] = Some(c);
@@ -294,75 +393,152 @@ fn classify(channels: &[Channel], rules: &[Rule]) -> (Vec<Scheme>, Vec<[usize; 3
     }
     let csc_sets = prefix_map
         .iter()
-        .filter_map(|&(_, [r, g, b])| Some([r?, g?, b?]))
+        .filter_map(|&(_, [r, g, b])| {
+            let (r, g, b) = (r?, g?, b?);
+            let (rx, ry) = (channels[r].x_samples(), channels[r].y_samples());
+            if channels[g].x_samples() == rx
+                && channels[b].x_samples() == rx
+                && channels[g].y_samples() == ry
+                && channels[b].y_samples() == ry
+            {
+                Some([r, g, b])
+            } else {
+                None
+            }
+        })
         .collect();
     (compression, csc_sets)
 }
 
-/// `ceilf((float) n / 8.0f)`.
-fn blocks_of(n: usize) -> usize {
-    ((n as f32) / 8.0).ceil() as usize
+/// Number of 8-wide / 8-tall DCT blocks covering `n` samples.
+#[inline]
+const fn blocks_of(n: usize) -> usize {
+    n.div_ceil(8)
 }
 
-fn layout(channels: &[Channel], rules: &[Rule], width: usize, lines: usize) -> Layout {
-    let (compression, csc_sets) = classify(channels, rules);
-    let max_ac = blocks_of(lines) * blocks_of(width) * 63 * 2;
-    let max_dc = blocks_of(lines) * blocks_of(width) * 2;
-    let pixel_count = lines * width;
-
-    let mut out_buffer_size: usize = rules.iter().map(rule_size).sum();
-    let mut num_lossy = 0usize;
-    let mut rle_buffer_size = 0usize;
-    let mut unknown_buffer_size = 0usize;
-    let mut planar_size = [0usize; 3];
-    for (c, channel) in channels.iter().enumerate() {
-        let bpe = channel.bytes_per_element();
-        match compression[c] {
-            Scheme::LossyDct => {
-                out_buffer_size += (2 * max_ac + 65536).max(compress_max_buffer_size(max_ac));
-                num_lossy += 1;
-            }
-            Scheme::Rle => {
-                rle_buffer_size += 2 * pixel_count * bpe;
-                planar_size[Scheme::Rle as usize] += 2 * pixel_count * bpe;
-            }
-            Scheme::Unknown => {
-                unknown_buffer_size += pixel_count * bpe;
-                planar_size[Scheme::Unknown as usize] += pixel_count * bpe;
-            }
-        }
-    }
-    out_buffer_size += compress_max_buffer_size(rle_buffer_size);
-    out_buffer_size += compress_max_buffer_size(unknown_buffer_size);
-    out_buffer_size += compress_max_buffer_size(max_dc * num_lossy);
-    out_buffer_size += Counters::SIZE;
-    if planar_size[Scheme::Unknown as usize] > 0 {
-        planar_size[Scheme::Unknown as usize] =
-            compress_max_buffer_size(planar_size[Scheme::Unknown as usize]);
-    }
-
-    // DwaCompressor_setupChannelData
+fn setup_planar_offsets<C: ChannelSpec>(
+    channels: &[C],
+    compression: &[Scheme],
+    width: usize,
+    lines: usize,
+) -> Result<Vec<usize>, Error> {
     let mut next = [0usize; 3];
     let mut planar_at = Vec::with_capacity(channels.len());
     for (c, channel) in channels.iter().enumerate() {
         let scheme = compression[c] as usize;
         planar_at.push(next[scheme]);
         if compression[c] != Scheme::LossyDct {
-            next[scheme] += width * lines * channel.bytes_per_element();
+            let cw = width.div_ceil(channel.x_samples());
+            let ch = lines.div_ceil(channel.y_samples());
+            let chan_bytes = cw
+                .checked_mul(ch)
+                .and_then(|p| p.checked_mul(channel.bytes_per_element()))
+                .ok_or(Error::InvalidArgument)?;
+            next[scheme] = next[scheme]
+                .checked_add(chan_bytes)
+                .ok_or(Error::InvalidArgument)?;
+        }
+    }
+    Ok(planar_at)
+}
+
+fn try_layout<C: ChannelSpec>(
+    channels: &[C],
+    rules: &[Rule],
+    width: usize,
+    lines: usize,
+) -> Result<Layout, Error> {
+    if width > MAX_DIM || lines > MAX_DIM {
+        return Err(Error::InvalidArgument);
+    }
+    let (compression, csc_sets) = classify(channels, rules);
+    let blocks = blocks_of(lines)
+        .checked_mul(blocks_of(width))
+        .ok_or(Error::InvalidArgument)?;
+    let max_ac = blocks.checked_mul(63 * 2).ok_or(Error::InvalidArgument)?;
+    let max_dc = blocks.checked_mul(2).ok_or(Error::InvalidArgument)?;
+
+    let mut out_buffer_size = 0usize;
+    for rule in rules {
+        out_buffer_size = out_buffer_size
+            .checked_add(rule_size(rule))
+            .ok_or(Error::InvalidArgument)?;
+    }
+    let mut num_lossy = 0usize;
+    let mut rle_buffer_size = 0usize;
+    let mut unknown_buffer_size = 0usize;
+    let mut planar_size = [0usize; 3];
+    for (c, channel) in channels.iter().enumerate() {
+        let cw = width.div_ceil(channel.x_samples());
+        let ch = lines.div_ceil(channel.y_samples());
+        let chan_bytes = ch
+            .checked_mul(cw)
+            .and_then(|p| p.checked_mul(channel.bytes_per_element()))
+            .ok_or(Error::InvalidArgument)?;
+        match compression[c] {
+            Scheme::LossyDct => {
+                let ac_pad = max_ac
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_add(65536))
+                    .ok_or(Error::InvalidArgument)?;
+                out_buffer_size = out_buffer_size
+                    .checked_add(ac_pad.max(compress_max_buffer_size(max_ac)))
+                    .ok_or(Error::InvalidArgument)?;
+                num_lossy += 1;
+            }
+            Scheme::Rle => {
+                let rle_room = chan_bytes.checked_mul(2).ok_or(Error::InvalidArgument)?;
+                rle_buffer_size = rle_buffer_size
+                    .checked_add(rle_room)
+                    .ok_or(Error::InvalidArgument)?;
+                planar_size[Scheme::Rle as usize] = planar_size[Scheme::Rle as usize]
+                    .checked_add(rle_room)
+                    .ok_or(Error::InvalidArgument)?;
+            }
+            Scheme::Unknown => {
+                unknown_buffer_size = unknown_buffer_size
+                    .checked_add(chan_bytes)
+                    .ok_or(Error::InvalidArgument)?;
+                planar_size[Scheme::Unknown as usize] = planar_size[Scheme::Unknown as usize]
+                    .checked_add(chan_bytes)
+                    .ok_or(Error::InvalidArgument)?;
+            }
         }
     }
 
-    Layout {
+    let packed_ac_size = max_ac
+        .checked_mul(num_lossy)
+        .ok_or(Error::InvalidArgument)?;
+    let packed_dc_size = max_dc
+        .checked_mul(num_lossy)
+        .ok_or(Error::InvalidArgument)?;
+    out_buffer_size = out_buffer_size
+        .checked_add(compress_max_buffer_size(rle_buffer_size))
+        .and_then(|s| s.checked_add(compress_max_buffer_size(unknown_buffer_size)))
+        .and_then(|s| s.checked_add(compress_max_buffer_size(packed_dc_size)))
+        .and_then(|s| s.checked_add(Counters::SIZE))
+        .ok_or(Error::InvalidArgument)?;
+
+    if planar_size[Scheme::Unknown as usize] > 0 {
+        let unk_max = compress_max_buffer_size(planar_size[Scheme::Unknown as usize]);
+        if unk_max == usize::MAX {
+            return Err(Error::InvalidArgument);
+        }
+        planar_size[Scheme::Unknown as usize] = unk_max;
+    }
+    let planar_at = setup_planar_offsets(channels, &compression, width, lines)?;
+
+    Ok(Layout {
         compression,
         csc_sets,
         out_buffer_size,
-        packed_ac_size: max_ac * num_lossy,
-        packed_dc_size: max_dc * num_lossy,
+        packed_ac_size,
+        packed_dc_size,
         rle_buffer_size,
         planar_size,
         unknown_size: unknown_buffer_size,
         planar_at,
-    }
+    })
 }
 
 /// The counters at the start of a block, in the order it stores them, as little-endian
@@ -480,179 +656,778 @@ impl Counters {
 }
 
 // ---------------------------------------------------------------------------------------
-// RLE (`internal_rle.c`) and the byte order of ZIP (`internal_zip.c`).
+// Line layout & zero-allocation row offsets.
 
-const MIN_RUN_LENGTH: usize = 3;
-const MAX_RUN_LENGTH: usize = 127;
-
-/// `internal_rle_compress`, into no more than about `out_bytes`.
-fn rle_compress(src: &[u8], out_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let end = src.len();
-    let mut runs = 0usize;
-    let mut rune = 1usize;
-    while runs < end {
-        let mut curcount = 0usize;
-        while rune < end && src[runs] == src[rune] && curcount < MAX_RUN_LENGTH {
-            rune += 1;
-            curcount += 1;
-        }
-        if curcount >= MIN_RUN_LENGTH - 1 {
-            out.push(curcount as u8);
-            out.push(src[runs]);
-            runs = rune;
-        } else {
-            // incompressible
-            curcount += 1;
-            while rune < end
-                && ((rune + 1 >= end || src[rune] != src[rune + 1])
-                    || (rune + 2 >= end || src[rune + 1] != src[rune + 2]))
-                && curcount < MAX_RUN_LENGTH
-            {
-                curcount += 1;
-                rune += 1;
-            }
-            out.push((-(curcount as i32)) as u8);
-            out.extend_from_slice(&src[runs..rune]);
-            runs = rune;
-        }
-        rune += 1;
-        if out.len() >= out_bytes {
-            break;
-        }
-    }
-    out
+/// Lightweight `Copy` descriptor for the byte offsets of a channel's sampled lines within a
+/// block.
+#[derive(Clone, Copy)]
+pub(super) enum RowOffsets<'a> {
+    /// Uniform line stride (`y * stride + base`), used whenever all channels have
+    /// `y_samples == 1`.
+    Strided {
+        base: usize,
+        stride: usize,
+        count: usize,
+    },
+    /// Explicit per-line byte offsets, used when vertical subsampling varies line sizes.
+    Slice(&'a [usize]),
 }
 
-/// `internal_rle_decompress`: the bytes made, or 0 for a stream that does not fit.
-fn rle_decompress(out: &mut [u8], src: &[u8]) -> usize {
-    let packsz = src.len();
-    let outsz = out.len();
-    let mut at = 0usize;
-    let mut unpackbytes = 0usize;
-    let mut outbytes = 0usize;
-    while unpackbytes < packsz {
-        let byte = src[at] as i8;
-        if byte < 0 {
-            let count = (-(i32::from(byte))) as usize;
-            at += 1;
-            unpackbytes += 1;
-            if unpackbytes + count > packsz {
-                return 0;
-            }
-            if outbytes + count > outsz {
-                return 0;
-            }
-            out[outbytes..outbytes + count].copy_from_slice(&src[at..at + count]);
-            at += count;
-            unpackbytes += count;
-            outbytes += count;
-        } else {
-            let count = byte as usize;
-            at += 1;
-            if unpackbytes + 2 > packsz {
-                return 0;
-            }
-            unpackbytes += 2;
-            let count = count + 1;
-            if outbytes + count > outsz {
-                return 0;
-            }
-            let value = src[at];
-            out[outbytes..outbytes + count].fill(value);
-            outbytes += count;
-            at += 1;
+impl<'a> RowOffsets<'a> {
+    #[inline]
+    pub(super) fn len(self) -> usize {
+        match self {
+            RowOffsets::Strided { count, .. } => count,
+            RowOffsets::Slice(slice) => slice.len(),
         }
     }
-    outbytes
-}
 
-/// `internal_zip_deconstruct_bytes`: the even bytes then the odd, as differences.
-fn zip_deconstruct_bytes(source: &[u8]) -> Vec<u8> {
-    let count = source.len();
-    let mut scratch = vec![0u8; count];
-    let half = count.div_ceil(2);
-    for (i, &byte) in source.iter().enumerate() {
-        if i % 2 == 0 {
-            scratch[i / 2] = byte;
-        } else {
-            scratch[half + i / 2] = byte;
+    #[inline]
+    pub(super) fn slice(self, start: usize, len: usize) -> RowOffsets<'a> {
+        match self {
+            RowOffsets::Strided {
+                base,
+                stride,
+                count,
+            } => {
+                debug_assert!(start + len <= count);
+                RowOffsets::Strided {
+                    base: base + start * stride,
+                    stride,
+                    count: len,
+                }
+            }
+            RowOffsets::Slice(slice) => RowOffsets::Slice(&slice[start..start + len]),
         }
     }
-    let mut p = i32::from(*scratch.first().unwrap_or(&0));
-    for t in scratch.iter_mut().skip(1) {
-        let d = i32::from(*t) - p + (128 + 256);
-        p = i32::from(*t);
-        *t = d as u8;
-    }
-    scratch
 }
 
-/// `internal_zip_reconstruct_bytes`.
-fn zip_reconstruct_bytes(source: &mut [u8]) -> Vec<u8> {
-    for i in 1..source.len() {
-        source[i] = (i32::from(source[i - 1]) + i32::from(source[i]) - 128) as u8;
+impl<'a> IntoIterator for RowOffsets<'a> {
+    type Item = usize;
+    type IntoIter = RowOffsetsIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        RowOffsetsIter {
+            rows: self,
+            index: 0,
+        }
     }
-    let count = source.len();
-    let half = count.div_ceil(2);
-    (0..count)
-        .map(|i| {
-            if i % 2 == 0 {
-                source[i / 2]
-            } else {
-                source[half + i / 2]
+}
+
+pub(super) struct RowOffsetsIter<'a> {
+    rows: RowOffsets<'a>,
+    index: usize,
+}
+
+impl Iterator for RowOffsetsIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        let i = self.index;
+        let row = match self.rows {
+            RowOffsets::Strided {
+                base,
+                stride,
+                count,
+            } => {
+                if i >= count {
+                    return None;
+                }
+                base + i * stride
             }
-        })
-        .collect()
+            RowOffsets::Slice(slice) => *slice.get(i)?,
+        };
+        self.index = i + 1;
+        Some(row)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.rows.len() - self.index;
+        (rem, Some(rem))
+    }
 }
 
-// ---------------------------------------------------------------------------------------
+impl ExactSizeIterator for RowOffsetsIter<'_> {}
 
-/// Where a block's channels lie: each line holds every channel's values for that line, one
-/// channel after another.
+/// Where a block's channels lie: each line holds every sampled channel's values for that line,
+/// one channel after another.
+enum LineStorage {
+    Uniform {
+        line_size: usize,
+        channel_at: Vec<usize>,
+        lines: usize,
+    },
+    Subsampled {
+        row_offsets: Vec<usize>,
+        ranges: Vec<(usize, usize)>,
+    },
+}
+
 struct LineLayout {
-    /// The bytes of a line.
-    line_size: usize,
-    /// Where each channel starts within a line.
-    channel_at: Vec<usize>,
-    lines: usize,
+    width: usize,
+    total_bytes: usize,
+    storage: LineStorage,
 }
 
 impl LineLayout {
-    fn new(channels: &[Channel], width: usize, lines: usize) -> Self {
-        let mut channel_at = Vec::with_capacity(channels.len());
-        let mut line_size = 0;
-        for channel in channels {
-            channel_at.push(line_size);
-            line_size += width * channel.bytes_per_element();
+    /// Validates `channels`, `width`, `lines`, and `expected_len` upfront without allocating
+    /// if the dimensions overflow or `total_bytes != expected_len`.
+    fn try_new_sized<C: ChannelSpec>(
+        channels: &[C],
+        width: usize,
+        lines: usize,
+        expected_len: usize,
+    ) -> Result<Self, Error> {
+        if width > MAX_DIM || lines > MAX_DIM {
+            return Err(Error::InvalidArgument);
         }
-        Self {
-            line_size,
-            channel_at,
-            lines,
+        let mut uniform_y = true;
+        for ch in channels {
+            let (xs, ys) = (ch.x_samples(), ch.y_samples());
+            if xs == 0 || ys == 0 || xs > MAX_DIM || ys > MAX_DIM {
+                return Err(Error::InvalidArgument);
+            }
+            if ys != 1 {
+                uniform_y = false;
+            }
+        }
+
+        if uniform_y {
+            let mut line_size = 0usize;
+            for ch in channels {
+                let cw = width.div_ceil(ch.x_samples());
+                let row_bytes = cw
+                    .checked_mul(ch.bytes_per_element())
+                    .ok_or(Error::InvalidArgument)?;
+                line_size = line_size
+                    .checked_add(row_bytes)
+                    .ok_or(Error::InvalidArgument)?;
+            }
+            let total_bytes = line_size.checked_mul(lines).ok_or(Error::InvalidArgument)?;
+            if total_bytes != expected_len {
+                return Err(Error::InvalidArgument);
+            }
+            let mut channel_at = Vec::with_capacity(channels.len());
+            let mut at = 0usize;
+            for ch in channels {
+                channel_at.push(at);
+                at += width.div_ceil(ch.x_samples()) * ch.bytes_per_element();
+            }
+            Ok(Self {
+                width,
+                total_bytes,
+                storage: LineStorage::Uniform {
+                    line_size,
+                    channel_at,
+                    lines,
+                },
+            })
+        } else {
+            let mut total_bytes = 0usize;
+            let mut total_rows = 0usize;
+            for ch in channels {
+                let cw = width.div_ceil(ch.x_samples());
+                let cl = lines.div_ceil(ch.y_samples());
+                let chan_bytes = cw
+                    .checked_mul(ch.bytes_per_element())
+                    .and_then(|r| r.checked_mul(cl))
+                    .ok_or(Error::InvalidArgument)?;
+                total_bytes = total_bytes
+                    .checked_add(chan_bytes)
+                    .ok_or(Error::InvalidArgument)?;
+                total_rows = total_rows.checked_add(cl).ok_or(Error::InvalidArgument)?;
+            }
+            if total_bytes != expected_len {
+                return Err(Error::InvalidArgument);
+            }
+
+            let mut ranges = Vec::with_capacity(channels.len());
+            let mut cursor = 0usize;
+            for ch in channels {
+                let cl = lines.div_ceil(ch.y_samples());
+                ranges.push((cursor, cl));
+                cursor += cl;
+            }
+            let mut row_offsets = vec![0usize; total_rows];
+            let mut write_idx: Vec<usize> = ranges.iter().map(|&(start, _)| start).collect();
+            let mut byte_at = 0usize;
+            for y in 0..lines {
+                for (c, ch) in channels.iter().enumerate() {
+                    if y % ch.y_samples() == 0 {
+                        row_offsets[write_idx[c]] = byte_at;
+                        write_idx[c] += 1;
+                        byte_at += width.div_ceil(ch.x_samples()) * ch.bytes_per_element();
+                    }
+                }
+            }
+            debug_assert_eq!(byte_at, total_bytes);
+            Ok(Self {
+                width,
+                total_bytes,
+                storage: LineStorage::Subsampled {
+                    row_offsets,
+                    ranges,
+                },
+            })
         }
     }
 
-    /// Where each line of channel `c` starts in the block.
-    fn rows(&self, c: usize) -> Vec<usize> {
-        (0..self.lines)
-            .map(|y| y * self.line_size + self.channel_at[c])
-            .collect()
+    #[inline]
+    fn rows(&self, c: usize) -> RowOffsets<'_> {
+        match &self.storage {
+            LineStorage::Uniform {
+                line_size,
+                channel_at,
+                lines,
+            } => RowOffsets::Strided {
+                base: channel_at[c],
+                stride: *line_size,
+                count: *lines,
+            },
+            LineStorage::Subsampled {
+                row_offsets,
+                ranges,
+            } => {
+                let (start, len) = ranges[c];
+                RowOffsets::Slice(&row_offsets[start..start + len])
+            }
+        }
+    }
+
+    #[inline]
+    fn channel_dims<C: ChannelSpec>(&self, channels: &[C], c: usize) -> (usize, usize) {
+        let cw = self.width.div_ceil(channels[c].x_samples());
+        let ch = self.rows(c).len();
+        (cw, ch)
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Reusable DWA Context & core encode/decode implementation.
+
+/// The channels' data, rearranged for the schemes that are not lossy.
+#[derive(Default)]
+struct Planar {
+    /// The channels kept whole (UNKNOWN), one after another.
+    unknown: Vec<u8>,
+    /// The channels run-length coded, each as the planes of its values' bytes.
+    rle: Vec<u8>,
+}
+
+/// A block's parts, decompressed.
+#[derive(Default)]
+struct Unpacked {
+    unknown: Vec<u8>,
+    ac: Vec<u16>,
+    dc: Vec<u16>,
+    rle: Vec<u8>,
+}
+
+/// Reusable encoder and decoder state for DWAA and DWAB blocks.
+///
+/// Reusing a `Context` across the scanline or tile blocks of an image avoids reallocating
+/// [`libdeflate_nrp::Compressor`] matchfinder tables, 16-bit Huffman encode/decode tables, and
+/// per-block planar and DCT coefficient buffers. All scratch allocations are created lazily on
+/// first use.
+#[derive(Default)]
+pub struct Context {
+    zlib_compressor: Option<Compressor>,
+    zlib_decompressor: Option<Decompressor>,
+    huf_enc: huf::EncodeScratch,
+    huf_dec: huf::DecodeScratch,
+    coefficients: lossy::Coefficients,
+    planar: Planar,
+    unpacked: Unpacked,
+    dct_decoder: lossy::Decoder,
+    scratch_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Context")
+            .field("has_zlib_compressor", &self.zlib_compressor.is_some())
+            .field("has_zlib_decompressor", &self.zlib_decompressor.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Context {
+    /// Creates an empty `Context` with zero upfront heap allocations.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Compresses `raw` into a newly allocated `Vec<u8>`, reusing this context's scratch
+    /// buffers.
+    ///
+    /// When the block does not shrink, returns a copy of `raw` (`packed.len() == raw.len()`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `raw` is not the length `channels`, `width` and `lines`
+    /// describe, or when `width` or `lines` exceeds `i32::MAX as usize`.
+    #[must_use = "returns the compressed block without modifying `raw`"]
+    pub fn compress(
+        &mut self,
+        raw: &[u8],
+        channels: &[Channel],
+        width: usize,
+        lines: usize,
+        level: f32,
+        ac_compression: AcCompression,
+    ) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.compress_into(raw, channels, width, lines, level, ac_compression, &mut out)?;
+        Ok(out)
+    }
+
+    /// Compresses `raw` into `out` (clearing `out` first), reusing this context's scratch
+    /// buffers and `out`'s capacity.
+    ///
+    /// When the block does not shrink, `out` receives `raw` unchanged (`out.len() == raw.len()`),
+    /// matching OpenEXR's uncompressed chunk fallback. If validation fails, `out` is left
+    /// untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `raw` is not the length `channels`, `width` and `lines`
+    /// describe, or when `width` or `lines` exceeds `i32::MAX as usize`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compress_into(
+        &mut self,
+        raw: &[u8],
+        channels: &[Channel],
+        width: usize,
+        lines: usize,
+        level: f32,
+        ac_compression: AcCompression,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.compress_generic(raw, channels, width, lines, level, ac_compression, out)
+    }
+
+    /// Compresses a subsampled block `raw` into `out`, reusing this context's scratch buffers.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `raw` does not match the subsampled byte size, when any
+    /// channel has `x_samples == 0` or `y_samples == 0`, or when dimensions exceed
+    /// `i32::MAX as usize`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compress_subsampled_into(
+        &mut self,
+        raw: &[u8],
+        channels: &[SubsampledChannel],
+        width: usize,
+        lines: usize,
+        level: f32,
+        ac_compression: AcCompression,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.compress_generic(raw, channels, width, lines, level, ac_compression, out)
+    }
+
+    /// Decompresses the DWA-encoded block `data` into `out`, reusing this context's scratch
+    /// buffers.
+    ///
+    /// Note that `decompress` expects a DWA stream (not an uncompressed fallback chunk where
+    /// `data.len() == out.len()`); use [`Context::decompress_chunk`] when reading `.exr` file
+    /// chunks that may have been stored uncompressed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `out` is not the byte size `channels`, `width` and
+    /// `lines` describe (leaving `out` untouched), or the [`Error`] OpenEXRCore reports for a
+    /// damaged or unsupported block.
+    pub fn decompress(
+        &mut self,
+        data: &[u8],
+        channels: &[Channel],
+        width: usize,
+        lines: usize,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        self.decompress_generic(data, channels, width, lines, out)
+    }
+
+    /// Decompresses an OpenEXR DWAA or DWAB chunk `data` into `out`, copying `data` directly
+    /// into `out` when `data.len() == out.len()` (an incompressible chunk stored verbatim) and
+    /// calling [`Context::decompress`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `out` is not the byte size `channels`, `width` and
+    /// `lines` describe (leaving `out` untouched), or the [`Error`] [`Context::decompress`]
+    /// reports for a damaged or unsupported DWA block.
+    pub fn decompress_chunk(
+        &mut self,
+        data: &[u8],
+        channels: &[Channel],
+        width: usize,
+        lines: usize,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        self.decompress_chunk_generic(data, channels, width, lines, out)
+    }
+
+    /// Decompresses a subsampled DWA-encoded block `data` into `out`, reusing this context's
+    /// scratch buffers.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `out` does not match the subsampled byte size or
+    /// sampling factors are invalid, or the [`Error`] OpenEXRCore reports for a damaged block.
+    pub fn decompress_subsampled(
+        &mut self,
+        data: &[u8],
+        channels: &[SubsampledChannel],
+        width: usize,
+        lines: usize,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        self.decompress_generic(data, channels, width, lines, out)
+    }
+
+    /// Decompresses a subsampled OpenEXR DWAA or DWAB chunk `data` into `out`, copying `data`
+    /// verbatim when `data.len() == out.len()` and calling [`Context::decompress_subsampled`]
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `out` does not match the subsampled byte size or
+    /// sampling factors are invalid, or the [`Error`] OpenEXRCore reports for a damaged block.
+    pub fn decompress_subsampled_chunk(
+        &mut self,
+        data: &[u8],
+        channels: &[SubsampledChannel],
+        width: usize,
+        lines: usize,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        self.decompress_chunk_generic(data, channels, width, lines, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compress_generic<C: ChannelSpec>(
+        &mut self,
+        raw: &[u8],
+        channels: &[C],
+        width: usize,
+        lines: usize,
+        level: f32,
+        ac_compression: AcCompression,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let rows = LineLayout::try_new_sized(channels, width, lines, raw.len())?;
+        let rules = rules(false);
+        let layout = try_layout(channels, &rules, width, lines)?;
+        let ac_tag = match ac_compression {
+            AcCompression::Huffman => STATIC_HUFFMAN,
+            AcCompression::Deflate => DEFLATE,
+        };
+        let mut counters = Counters {
+            version: 2,
+            ac_compression: ac_tag,
+            ..Counters::default()
+        };
+
+        out.clear();
+        out.resize(Counters::SIZE, 0);
+        write_rules(out, &rules, channels);
+
+        self.coefficients.clear();
+        let encoder = Encoder {
+            raw,
+            channels,
+            rows: &rows,
+            layout: &layout,
+            quant_base_error: level / 100_000.0,
+        };
+        let processed = encoder.encode_csc_sets(&mut self.coefficients);
+        encoder.split_channels(
+            &processed,
+            &mut self.coefficients,
+            &mut self.planar,
+            &mut counters,
+        );
+        counters.ac_uncompressed_count = self.coefficients.ac.len() as u64;
+        counters.dc_uncompressed_count = self.coefficients.dc.len() as u64;
+
+        if !self.pack_streams(ac_compression, &layout, &mut counters, out) {
+            // (Stored as it is, the block too large for the coder.)
+            out.clear();
+            out.extend_from_slice(raw);
+            return Ok(());
+        }
+
+        counters.write(&mut out[..Counters::SIZE]);
+        if out.len() >= raw.len() {
+            out.clear();
+            out.extend_from_slice(raw);
+        }
+        Ok(())
+    }
+
+    /// Appends the compressed UNKNOWN, AC, DC and RLE streams to `out`, or returns `false`
+    /// when Huffman AC overflows `layout.out_buffer_size`.
+    fn pack_streams(
+        &mut self,
+        ac_compression: AcCompression,
+        layout: &Layout,
+        counters: &mut Counters,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if counters.unknown_uncompressed_size > 0 {
+            let size = counters.unknown_uncompressed_size as usize;
+            let written = compress_append(
+                &mut self.zlib_compressor,
+                Level::L9,
+                &self.planar.unknown[..size],
+                out,
+            );
+            counters.unknown_compressed_size = written as u64;
+        }
+        if !self.coefficients.ac.is_empty() {
+            let written = match ac_compression {
+                AcCompression::Deflate => {
+                    u16_slice_to_le_bytes(&self.coefficients.ac, &mut self.scratch_bytes);
+                    compress_append(
+                        &mut self.zlib_compressor,
+                        Level::L9,
+                        &self.scratch_bytes,
+                        out,
+                    )
+                }
+                AcCompression::Huffman => {
+                    let room = layout.out_buffer_size.saturating_sub(out.len());
+                    let Ok(written) = huf::compress_into_with_scratch(
+                        &self.coefficients.ac,
+                        room,
+                        out,
+                        &mut self.huf_enc,
+                    ) else {
+                        return false;
+                    };
+                    written
+                }
+            };
+            counters.ac_compressed_size = written as u64;
+        }
+        if !self.coefficients.dc.is_empty() {
+            deconstruct_u16_le(&self.coefficients.dc, &mut self.scratch_bytes);
+            let written = compress_append(
+                &mut self.zlib_compressor,
+                DEFAULT_ZLIB_LEVEL,
+                &self.scratch_bytes,
+                out,
+            );
+            counters.dc_compressed_size = written as u64;
+        }
+        if counters.rle_raw_size > 0 {
+            let size = counters.rle_raw_size as usize;
+            self.scratch_bytes.clear();
+            crate::rle::compress_bounded_into(
+                &self.planar.rle[..size],
+                layout.rle_buffer_size,
+                &mut self.scratch_bytes,
+            );
+            counters.rle_uncompressed_size = self.scratch_bytes.len() as u64;
+            let written = compress_append(
+                &mut self.zlib_compressor,
+                Level::L9,
+                &self.scratch_bytes,
+                out,
+            );
+            counters.rle_compressed_size = written as u64;
+        }
+        true
+    }
+
+    fn decompress_chunk_generic<C: ChannelSpec>(
+        &mut self,
+        data: &[u8],
+        channels: &[C],
+        width: usize,
+        lines: usize,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let rows = LineLayout::try_new_sized(channels, width, lines, out.len())?;
+        if data.len() == rows.total_bytes {
+            out.copy_from_slice(data);
+            return Ok(());
+        }
+        self.decompress_with_rows(data, channels, width, lines, &rows, out)
+    }
+
+    fn decompress_generic<C: ChannelSpec>(
+        &mut self,
+        data: &[u8],
+        channels: &[C],
+        width: usize,
+        lines: usize,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let rows = LineLayout::try_new_sized(channels, width, lines, out.len())?;
+        self.decompress_with_rows(data, channels, width, lines, &rows, out)
+    }
+
+    fn decompress_with_rows<C: ChannelSpec>(
+        &mut self,
+        data: &[u8],
+        channels: &[C],
+        width: usize,
+        lines: usize,
+        rows: &LineLayout,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let Some(header) = data.first_chunk::<{ Counters::SIZE }>() else {
+            return Err(Error::CorruptChunk);
+        };
+        out.fill(0);
+        let counters = Counters::read(header);
+        counters.check(data.len() as u64, out.len() as u64)?;
+
+        let mut data_at = Counters::SIZE;
+        let rules = if counters.version < 2 {
+            rules(true)
+        } else {
+            let (rules, size) = read_rules(&data[data_at..])?;
+            data_at += size;
+            rules
+        };
+        let layout = try_layout(channels, &rules, width, lines)?;
+        let parts = Parts::locate(data, data_at, &counters)?;
+        if counters.version > 2 {
+            return Err(Error::BadChunkLeader);
+        }
+        let required = |scheme: Scheme| -> u64 {
+            channels
+                .iter()
+                .enumerate()
+                .filter(|&(c, _)| layout.compression[c] == scheme)
+                .map(|(c, channel)| {
+                    let (cw, ch) = rows.channel_dims(channels, c);
+                    (cw * ch * channel.bytes_per_element()) as u64
+                })
+                .sum()
+        };
+        validate_size(
+            required(Scheme::Unknown),
+            counters.unknown_compressed_size,
+            counters.unknown_uncompressed_size,
+            0,
+        )?;
+        validate_size(
+            required(Scheme::Rle),
+            counters.rle_compressed_size,
+            counters.rle_raw_size,
+            counters.rle_uncompressed_size,
+        )?;
+
+        let decompressor = self.zlib_decompressor.get_or_insert_with(Decompressor::new);
+        parts.unpack_unknown(&counters, &layout, decompressor, &mut self.unpacked.unknown)?;
+        parts.unpack_ac(
+            &counters,
+            &layout,
+            decompressor,
+            &mut self.huf_dec,
+            &mut self.scratch_bytes,
+            &mut self.unpacked.ac,
+        )?;
+        parts.unpack_dc(
+            &counters,
+            &layout,
+            decompressor,
+            &mut self.scratch_bytes,
+            &mut self.unpacked.dc,
+        )?;
+        parts.unpack_rle(
+            &counters,
+            &layout,
+            decompressor,
+            &mut self.scratch_bytes,
+            &mut self.unpacked.rle,
+        )?;
+
+        decode_channels(
+            channels,
+            rows,
+            &layout,
+            &mut self.dct_decoder,
+            &self.unpacked,
+            &counters,
+            out,
+        )
+    }
+}
+
+fn u16_slice_to_le_bytes(src: &[u16], dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(src.len() * 2);
+    for &v in src {
+        dst.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Equivalent to converting `src` to little-endian bytes and running `zip::deconstruct_bytes`,
+/// without allocating an intermediate byte vector.
+fn deconstruct_u16_le(src: &[u16], scratch: &mut Vec<u8>) {
+    let half = src.len();
+    let count = half * 2;
+    scratch.clear();
+    scratch.resize(count, 0);
+    let (evens, odds) = scratch.split_at_mut(half);
+    for ((dst_e, dst_o), &val) in evens.iter_mut().zip(odds.iter_mut()).zip(src) {
+        let [lo, hi] = val.to_le_bytes();
+        *dst_e = lo;
+        *dst_o = hi;
+    }
+    for i in (1..count).rev() {
+        scratch[i] = scratch[i].wrapping_sub(scratch[i - 1]).wrapping_add(128);
+    }
+}
+
+/// Reverses `zip::deconstruct_bytes` directly from `scratch` (`2 * count` bytes) into `count`
+/// little-endian `u16` values in `dst`.
+fn reconstruct_u16_le(scratch: &mut [u8], dst: &mut Vec<u16>) {
+    let total = scratch.len();
+    for i in 1..total {
+        scratch[i] = scratch[i - 1].wrapping_add(scratch[i]).wrapping_sub(128);
+    }
+    let count = total / 2;
+    dst.clear();
+    dst.resize(count, 0);
+    let (evens, odds) = scratch.split_at(count);
+    for (out, (&lo, &hi)) in dst.iter_mut().zip(evens.iter().zip(odds)) {
+        *out = u16::from_le_bytes([lo, hi]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Top-level stateless functions.
 
 /// Compresses the block `raw` of `width` pixels and `lines` lines with DWAA or DWAB
 /// (`DwaCompressor_compress`).
 ///
 /// `raw` holds the lines one after the other, each with its channels one after the other, in
 /// the order of `channels`, as little-endian values. `level` is the file's
-/// `dwaCompressionLevel` (OpenEXR's default is 45): higher is smaller and lossier. A block
-/// that does not come out smaller is returned as it is, as OpenEXR stores it.
+/// `dwaCompressionLevel` (OpenEXR's default is [`DEFAULT_LEVEL`], `45.0`): higher is smaller
+/// and lossier.
+///
+/// When the compressed representation is not strictly smaller than `raw`, `raw` is returned
+/// unchanged (`packed.len() == raw.len()`), matching how OpenEXR stores incompressible chunks
+/// verbatim. Use [`decompress_chunk`] when reading chunks back if they may be uncompressed, or
+/// [`Context`] to reuse scratch buffers across multiple blocks.
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArgument`] when `raw` is not the length the channels, width and lines
-/// make.
+/// [`Error::InvalidArgument`] when `raw` is not the byte length `channels`, `width` and
+/// `lines` make, or when `width` or `lines` exceeds `i32::MAX as usize`.
+#[must_use = "returns the compressed block without modifying `raw`"]
 pub fn compress(
     raw: &[u8],
     channels: &[Channel],
@@ -661,98 +1436,134 @@ pub fn compress(
     level: f32,
     ac_compression: AcCompression,
 ) -> Result<Vec<u8>, Error> {
-    let rows = LineLayout::new(channels, width, lines);
-    if rows.line_size.checked_mul(lines) != Some(raw.len()) {
-        return Err(Error::InvalidArgument);
-    }
-    let rules = rules(false);
-    let layout = layout(channels, &rules, width, lines);
-    let encoder = Encoder {
+    Context::new().compress(raw, channels, width, lines, level, ac_compression)
+}
+
+/// Compresses a block `raw` whose channels carry per-channel subsampling factors
+/// (`x_samples`, `y_samples`).
+///
+/// When the compressed block is not strictly smaller than `raw`, a copy of `raw` is returned
+/// (`packed.len() == raw.len()`).
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when `raw` is not the byte length `channels`, `width` and
+/// `lines` describe, when any `x_samples` or `y_samples` is `0`, or when dimensions exceed
+/// `i32::MAX as usize`.
+#[must_use = "returns the compressed block without modifying `raw`"]
+pub fn compress_subsampled(
+    raw: &[u8],
+    channels: &[SubsampledChannel],
+    width: usize,
+    lines: usize,
+    level: f32,
+    ac_compression: AcCompression,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    Context::new().compress_subsampled_into(
         raw,
         channels,
         width,
         lines,
-        rows: &rows,
-        layout: &layout,
-        quant_base_error: level / 100_000.0,
-    };
-
-    let mut counters = Counters {
-        version: 2,
-        ac_compression: match ac_compression {
-            AcCompression::Huffman => STATIC_HUFFMAN,
-            AcCompression::Deflate => DEFLATE,
-        },
-        ..Counters::default()
-    };
-    // The counters, written last, then the rules relevant to the channels.
-    let mut out = vec![0u8; Counters::SIZE];
-    write_rules(&mut out, &rules, channels);
-
-    let mut coefficients = lossy::Coefficients::default();
-    let processed = encoder.encode_csc_sets(&mut coefficients);
-    let planar = encoder.split_channels(&processed, &mut coefficients, &mut counters);
-    let lossy::Coefficients {
-        ac: packed_ac,
-        dc: packed_dc,
-    } = coefficients;
-    counters.ac_uncompressed_count = packed_ac.len() as u64;
-    counters.dc_uncompressed_count = packed_dc.len() as u64;
-
-    // UNKNOWN data first, then the AC coefficients, the DC values and the RLE data.
-    if counters.unknown_uncompressed_size > 0 {
-        let size = counters.unknown_uncompressed_size as usize;
-        let packed = compress_buffer(Level::BEST, &planar.unknown[..size]);
-        counters.unknown_compressed_size = packed.len() as u64;
-        out.extend_from_slice(&packed);
-    }
-    if !packed_ac.is_empty() {
-        let packed = match ac_compression {
-            AcCompression::Deflate => {
-                let bytes: Vec<u8> = packed_ac.iter().flat_map(|v| v.to_le_bytes()).collect();
-                compress_buffer(Level::BEST, &bytes)
-            }
-            AcCompression::Huffman => {
-                match huf::compress(&packed_ac, layout.out_buffer_size - out.len()) {
-                    Ok(packed) => packed,
-                    // (Stored as it is, the block too large for the coder.)
-                    Err(_) => return Ok(raw.to_vec()),
-                }
-            }
-        };
-        counters.ac_compressed_size = packed.len() as u64;
-        out.extend_from_slice(&packed);
-    }
-    if !packed_dc.is_empty() {
-        let bytes: Vec<u8> = packed_dc.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let packed = compress_buffer(DEFAULT_LEVEL, &zip_deconstruct_bytes(&bytes));
-        counters.dc_compressed_size = packed.len() as u64;
-        out.extend_from_slice(&packed);
-    }
-    if counters.rle_raw_size > 0 {
-        let size = counters.rle_raw_size as usize;
-        let rle = rle_compress(&planar.rle[..size], layout.rle_buffer_size);
-        counters.rle_uncompressed_size = rle.len() as u64;
-        let packed = compress_buffer(Level::BEST, &rle);
-        counters.rle_compressed_size = packed.len() as u64;
-        out.extend_from_slice(&packed);
-    }
-
-    counters.write(&mut out[..Counters::SIZE]);
-    if out.len() >= raw.len() {
-        return Ok(raw.to_vec());
-    }
+        level,
+        ac_compression,
+        &mut out,
+    )?;
     Ok(out)
 }
 
+/// Decompresses the DWAA or DWAB stream `data` of `width` pixels and `lines` lines into `out`
+/// (`DwaCompressor_uncompress`).
+///
+/// `out` must have the block's exact uncompressed byte size, and receives its lines in the
+/// layout [`compress`] expects. Note that `decompress` decodes a DWA stream (starting with the
+/// 88-byte DWA header); to automatically pass through uncompressed fallback chunks where
+/// `data.len() == out.len()`, call [`decompress_chunk`].
+///
+/// # Errors
+///
+/// - [`Error::InvalidArgument`] if `out.len()` does not match the byte length `channels`,
+///   `width` and `lines` describe, or if `width` or `lines` exceeds `i32::MAX as usize` (checked
+///   before modifying `out` or allocating).
+/// - For a damaged or unsupported DWA block, the [`Error`] OpenEXRCore reports, most often
+///   [`Error::CorruptChunk`].
+pub fn decompress(
+    data: &[u8],
+    channels: &[Channel],
+    width: usize,
+    lines: usize,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    Context::new().decompress(data, channels, width, lines, out)
+}
+
+/// Decompresses an OpenEXR DWAA or DWAB chunk `data` of `width` pixels and `lines` lines into
+/// `out`.
+///
+/// When `data.len() == out.len()` (an incompressible chunk stored uncompressed, as [`compress`]
+/// returns), `data` is copied directly into `out`; otherwise [`decompress`] decodes the DWA
+/// stream.
+///
+/// # Errors
+///
+/// - [`Error::InvalidArgument`] if `out.len()` does not match the byte length `channels`,
+///   `width` and `lines` describe, or if `width` or `lines` exceeds `i32::MAX as usize` (checked
+///   before modifying `out` or allocating).
+/// - Otherwise, the [`Error`] [`decompress`] reports for a damaged or unsupported DWA stream.
+pub fn decompress_chunk(
+    data: &[u8],
+    channels: &[Channel],
+    width: usize,
+    lines: usize,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    Context::new().decompress_chunk(data, channels, width, lines, out)
+}
+
+/// Decompresses a subsampled DWA-encoded stream `data` into `out`.
+///
+/// # Errors
+///
+/// - [`Error::InvalidArgument`] if `out.len()` does not match the subsampled byte length, if
+///   any `x_samples` or `y_samples` is `0`, or if dimensions exceed `i32::MAX as usize`.
+/// - Otherwise, the [`Error`] OpenEXRCore reports for a damaged or unsupported DWA block.
+pub fn decompress_subsampled(
+    data: &[u8],
+    channels: &[SubsampledChannel],
+    width: usize,
+    lines: usize,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    Context::new().decompress_subsampled(data, channels, width, lines, out)
+}
+
+/// Decompresses a subsampled OpenEXR DWAA or DWAB chunk `data` into `out`, copying `data`
+/// verbatim when `data.len() == out.len()` and calling [`decompress_subsampled`] otherwise.
+///
+/// # Errors
+///
+/// - [`Error::InvalidArgument`] if `out.len()` does not match the subsampled byte length, if
+///   any `x_samples` or `y_samples` is `0`, or if dimensions exceed `i32::MAX as usize`.
+/// - Otherwise, the [`Error`] [`decompress_subsampled`] reports for a damaged or unsupported
+///   DWA block.
+pub fn decompress_subsampled_chunk(
+    data: &[u8],
+    channels: &[SubsampledChannel],
+    width: usize,
+    lines: usize,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    Context::new().decompress_subsampled_chunk(data, channels, width, lines, out)
+}
+
 /// Writes the rules that match one of `channels` or more, after their size in bytes.
-fn write_rules(out: &mut Vec<u8>, rules: &[Rule], channels: &[Channel]) {
+fn write_rules<C: ChannelSpec>(out: &mut Vec<u8>, rules: &[Rule], channels: &[C]) {
     let rules_at = out.len();
     out.extend_from_slice(&[0, 0]);
     for rule in rules {
-        let matches = |channel: &Channel| {
-            let suffix = find_suffix(channel.name.as_bytes());
-            rule_matches(rule, suffix, channel.pixel_type)
+        let matches = |channel: &C| {
+            let suffix = find_suffix(channel.name().as_bytes());
+            rule_matches(rule, suffix, channel.pixel_type())
         };
         if channels.iter().any(matches) {
             write_rule(rule, out);
@@ -762,49 +1573,37 @@ fn write_rules(out: &mut Vec<u8>, rules: &[Rule], channels: &[Channel]) {
     out[rules_at..rules_at + 2].copy_from_slice(&rule_size.to_le_bytes());
 }
 
-/// The channels' data, rearranged for the schemes that are not lossy.
-struct Planar {
-    /// The channels kept whole (UNKNOWN), one after another.
-    unknown: Vec<u8>,
-    /// The channels run-length coded, each as the planes of its values' bytes.
-    rle: Vec<u8>,
-}
-
 /// A block being compressed, and what is known of its channels.
-struct Encoder<'a> {
+struct Encoder<'a, C> {
     raw: &'a [u8],
-    channels: &'a [Channel<'a>],
-    width: usize,
-    lines: usize,
+    channels: &'a [C],
     rows: &'a LineLayout,
     layout: &'a Layout,
     quant_base_error: f32,
 }
 
-impl Encoder<'_> {
+impl<C: ChannelSpec> Encoder<'_, C> {
     /// Codes each set of red, green and blue channels into `coefficients` as Y'CbCr, and
     /// returns which channels those are.
     fn encode_csc_sets(&self, coefficients: &mut lossy::Coefficients) -> Vec<bool> {
         let mut processed = vec![false; self.channels.len()];
         for set in &self.layout.csc_sets {
-            let sources: Vec<lossy::Source> = set
-                .iter()
-                .map(|&c| lossy::Source {
+            let (cw, ch) = self.rows.channel_dims(self.channels, set[0]);
+            if cw > 0 && ch > 0 {
+                let sources = set.map(|c| lossy::Source {
                     rows: self.rows.rows(c),
-                    pixel_type: self.channels[c].pixel_type,
-                })
-                .collect();
-            let (width, lines) = (self.width, self.lines);
-            let base_error = self.quant_base_error;
-            lossy::encode(
-                self.raw,
-                &sources,
-                base_error,
-                true,
-                width,
-                lines,
-                coefficients,
-            );
+                    pixel_type: self.channels[c].pixel_type(),
+                });
+                lossy::encode(
+                    self.raw,
+                    &sources,
+                    self.quant_base_error,
+                    true,
+                    cw,
+                    ch,
+                    coefficients,
+                );
+            }
             for &c in set {
                 processed[c] = true;
             }
@@ -813,50 +1612,57 @@ impl Encoder<'_> {
     }
 
     /// Codes each channel not yet `processed` by its scheme: lossy ones into `coefficients`,
-    /// the others into the planar buffers returned, counting their bytes in `counters`.
+    /// the others into `planar`, counting their bytes in `counters`.
     fn split_channels(
         &self,
         processed: &[bool],
         coefficients: &mut lossy::Coefficients,
+        planar: &mut Planar,
         counters: &mut Counters,
-    ) -> Planar {
-        let (raw, width, lines) = (self.raw, self.width, self.lines);
+    ) {
+        let raw = self.raw;
         // (Only the bytes the channels fill: OpenEXRCore's buffers are larger.)
-        let mut planar = Planar {
-            unknown: vec![0u8; self.layout.unknown_size],
-            rle: vec![0u8; self.layout.planar_size[Scheme::Rle as usize]],
-        };
+        planar.unknown.clear();
+        planar.unknown.resize(self.layout.unknown_size, 0);
+        planar.rle.clear();
+        planar
+            .rle
+            .resize(self.layout.planar_size[Scheme::Rle as usize], 0);
+
         for (c, channel) in self.channels.iter().enumerate() {
             if processed[c] {
                 continue;
             }
+            let (cw, ch) = self.rows.channel_dims(self.channels, c);
+            if cw == 0 || ch == 0 {
+                continue;
+            }
             let bpe = channel.bytes_per_element();
-            let row_bytes = width * bpe;
+            let row_bytes = cw * bpe;
             let base = self.layout.planar_at[c];
             match self.layout.compression[c] {
                 Scheme::LossyDct => {
                     let source = lossy::Source {
                         rows: self.rows.rows(c),
-                        pixel_type: channel.pixel_type,
+                        pixel_type: channel.pixel_type(),
                     };
-                    let base_error = self.quant_base_error;
-                    let nonlinear = !channel.linear;
+                    let nonlinear = !channel.linear();
                     lossy::encode(
                         raw,
                         &[source],
-                        base_error,
+                        self.quant_base_error,
                         nonlinear,
-                        width,
-                        lines,
+                        cw,
+                        ch,
                         coefficients,
                     );
                 }
                 Scheme::Rle => {
                     // The first bytes of each value together, then the second, and so on.
-                    let plane = width * lines;
+                    let plane = cw * ch;
                     let mut end = [0usize; 4];
                     for row in self.rows.rows(c) {
-                        for x in 0..width {
+                        for x in 0..cw {
                             for (byte, e) in end.iter_mut().enumerate().take(bpe) {
                                 planar.rle[base + byte * plane + *e] = raw[row + x * bpe + byte];
                                 *e += 1;
@@ -870,87 +1676,11 @@ impl Encoder<'_> {
                         planar.unknown[base + y * row_bytes..base + (y + 1) * row_bytes]
                             .copy_from_slice(&raw[row..row + row_bytes]);
                     }
-                    counters.unknown_uncompressed_size += (width * lines * bpe) as u64;
+                    counters.unknown_uncompressed_size += (cw * ch * bpe) as u64;
                 }
             }
         }
-        planar
     }
-}
-
-/// Decompresses the DWAA or DWAB block `data` of `width` pixels and `lines` lines into `out`
-/// (`DwaCompressor_uncompress`).
-///
-/// `out` is the block's uncompressed size, and receives its lines as [`compress`] takes them.
-///
-/// # Errors
-///
-/// For a block that OpenEXRCore refuses, the [`Error`] it reports, most often
-/// [`Error::CorruptChunk`].
-pub fn decompress(
-    data: &[u8],
-    channels: &[Channel],
-    width: usize,
-    lines: usize,
-    out: &mut [u8],
-) -> Result<(), Error> {
-    let Some(header) = data.first_chunk::<{ Counters::SIZE }>() else {
-        return Err(Error::CorruptChunk);
-    };
-    out.fill(0);
-    let counters = Counters::read(header);
-    counters.check(data.len() as u64, out.len() as u64)?;
-
-    let mut data_at = Counters::SIZE;
-    let rules = if counters.version < 2 {
-        rules(true)
-    } else {
-        let (rules, size) = read_rules(&data[data_at..])?;
-        data_at += size;
-        rules
-    };
-    let layout = layout(channels, &rules, width, lines);
-    let parts = Parts::locate(data, data_at, &counters)?;
-    if counters.version > 2 {
-        return Err(Error::BadChunkLeader);
-    }
-    let required = |scheme: Scheme| -> u64 {
-        let bytes = |(_, channel): (usize, &Channel)| width * lines * channel.bytes_per_element();
-        let of_scheme = |(c, _): &(usize, &Channel)| layout.compression[*c] == scheme;
-        channels
-            .iter()
-            .enumerate()
-            .filter(of_scheme)
-            .map(bytes)
-            .sum::<usize>() as u64
-    };
-    validate_size(
-        required(Scheme::Unknown),
-        counters.unknown_compressed_size,
-        counters.unknown_uncompressed_size,
-        0,
-    )?;
-    validate_size(
-        required(Scheme::Rle),
-        counters.rle_compressed_size,
-        counters.rle_raw_size,
-        counters.rle_uncompressed_size,
-    )?;
-
-    let unpacked = Unpacked {
-        unknown: parts.unpack_unknown(&counters, &layout)?,
-        ac: parts.unpack_ac(&counters, &layout)?,
-        dc: parts.unpack_dc(&counters, &layout)?,
-        rle: parts.unpack_rle(&counters, &layout)?,
-    };
-    let decoder = Decoding {
-        channels,
-        width,
-        lines,
-        rows: LineLayout::new(channels, width, lines),
-        layout: &layout,
-    };
-    decoder.decode(out, &unpacked, &counters)
 }
 
 /// `DwaCompressor_readChannelRules`: the rules at the start of `data`, and the bytes they
@@ -1022,210 +1752,252 @@ impl<'a> Parts<'a> {
     }
 
     /// The channels kept whole, after ZIP.
-    fn unpack_unknown(&self, counters: &Counters, layout: &Layout) -> Result<Vec<u8>, Error> {
+    fn unpack_unknown(
+        &self,
+        counters: &Counters,
+        layout: &Layout,
+        decompressor: &mut Decompressor,
+        planar: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let size = counters.unknown_uncompressed_size;
         // (Only the bytes the stream holds or the channels read: OpenEXRCore's buffer is
         // larger.)
         if size > layout.planar_size[Scheme::Unknown as usize] as u64 {
             return Err(Error::CorruptChunk);
         }
-        let mut planar = vec![0u8; layout.unknown_size.max(size as usize)];
+        planar.clear();
+        let needed = layout.unknown_size.max(size as usize);
+        if needed == 0 {
+            return Ok(());
+        }
+        planar.resize(needed, 0);
         if counters.unknown_compressed_size > 0 {
-            let made = uncompress_buffer(self.unknown, &mut planar[..size as usize])
+            let made = uncompress_with(decompressor, self.unknown, &mut planar[..size as usize])
                 .map_err(|_| Error::CorruptChunk)?;
             if made as u64 != size {
                 return Err(Error::CorruptChunk);
             }
         }
-        Ok(planar)
+        Ok(())
     }
 
-    /// The AC coefficients, after Huffman coding or ZIP.
-    fn unpack_ac(&self, counters: &Counters, layout: &Layout) -> Result<Vec<u16>, Error> {
-        let mut packed = vec![0u16; layout.packed_ac_size / 2];
+    /// The AC coefficients, after Huffman coding or ZIP. Lazy-allocated so zero-sized streams
+    /// allocate nothing.
+    fn unpack_ac(
+        &self,
+        counters: &Counters,
+        layout: &Layout,
+        decompressor: &mut Decompressor,
+        huf_dec: &mut huf::DecodeScratch,
+        scratch_bytes: &mut Vec<u8>,
+        packed: &mut Vec<u16>,
+    ) -> Result<(), Error> {
+        packed.clear();
         if counters.ac_compressed_size == 0 {
-            return Ok(packed);
+            if counters.ac_uncompressed_count > 0 && layout.packed_ac_size > 0 {
+                // Match OpenEXRCore on damaged blocks where `ac_compressed_size == 0` while
+                // `ac_uncompressed_count > 0`: zeros up to `packed_ac_size / 2` are readable.
+                let zero_count =
+                    (counters.ac_uncompressed_count as usize).min(layout.packed_ac_size / 2);
+                packed.resize(zero_count, 0);
+            }
+            return Ok(());
         }
         let count = counters.ac_uncompressed_count;
-        if layout.packed_ac_size == 0 || count * 2 > layout.packed_ac_size as u64 {
+        let Some(byte_size) = count.checked_mul(2) else {
+            return Err(Error::CorruptChunk);
+        };
+        if layout.packed_ac_size == 0 || byte_size > layout.packed_ac_size as u64 {
             return Err(Error::CorruptChunk);
         }
         let count = count as usize;
+        packed.resize(count, 0);
         match counters.ac_compression {
-            STATIC_HUFFMAN => huf::decompress(self.ac, &mut packed[..count])?,
+            STATIC_HUFFMAN => huf::decompress_with_scratch(self.ac, &mut packed[..count], huf_dec)?,
             DEFLATE => {
-                let mut bytes = vec![0u8; count * 2];
-                let made = uncompress_buffer(self.ac, &mut bytes)?;
+                scratch_bytes.clear();
+                scratch_bytes.resize(count * 2, 0);
+                let made = uncompress_with(decompressor, self.ac, scratch_bytes)?;
                 if made != count * 2 {
                     return Err(Error::CorruptChunk);
                 }
-                for (value, pair) in packed.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                for (value, pair) in packed.iter_mut().zip(scratch_bytes.as_chunks::<2>().0) {
                     *value = u16::from_le_bytes(*pair);
                 }
             }
             _ => return Err(Error::CorruptChunk),
         }
-        Ok(packed)
+        Ok(())
     }
 
-    /// The DC values, after ZIP of their reordered bytes.
-    fn unpack_dc(&self, counters: &Counters, layout: &Layout) -> Result<Vec<u16>, Error> {
-        let mut packed = vec![0u16; layout.packed_dc_size / 2];
+    /// The DC values, after ZIP of their reordered bytes. Lazy-allocated so zero-sized streams
+    /// allocate nothing.
+    fn unpack_dc(
+        &self,
+        counters: &Counters,
+        layout: &Layout,
+        decompressor: &mut Decompressor,
+        scratch_bytes: &mut Vec<u8>,
+        packed: &mut Vec<u16>,
+    ) -> Result<(), Error> {
+        packed.clear();
         if counters.dc_compressed_size == 0 {
             // If the compressed size is 0, then the uncompressed size must also be zero.
             return if counters.dc_uncompressed_count == 0 {
-                Ok(packed)
+                Ok(())
             } else {
                 Err(Error::CorruptChunk)
             };
         }
-        let size = counters.dc_uncompressed_count * 2;
+        let Some(size) = counters.dc_uncompressed_count.checked_mul(2) else {
+            return Err(Error::CorruptChunk);
+        };
         if size > layout.packed_dc_size as u64 {
             return Err(Error::CorruptChunk);
         }
-        let mut scratch = vec![0u8; size as usize];
-        match uncompress_buffer(self.dc, &mut scratch) {
-            Ok(made) if made as u64 == size => {}
+        let size = size as usize;
+        scratch_bytes.clear();
+        scratch_bytes.resize(size, 0);
+        match uncompress_with(decompressor, self.dc, scratch_bytes) {
+            Ok(made) if made == size => {}
             _ => return Err(Error::CorruptChunk),
         }
-        let bytes = zip_reconstruct_bytes(&mut scratch);
-        for (value, pair) in packed.iter_mut().zip(bytes.as_chunks::<2>().0) {
-            *value = u16::from_le_bytes(*pair);
-        }
-        Ok(packed)
+        reconstruct_u16_le(scratch_bytes, packed);
+        Ok(())
     }
 
-    /// The run-length coded channels, after ZIP and the run-length decoding.
-    fn unpack_rle(&self, counters: &Counters, layout: &Layout) -> Result<Vec<u8>, Error> {
-        let mut planar = vec![0u8; layout.planar_size[Scheme::Rle as usize]];
+    /// The run-length coded channels, after ZIP and run-length decoding. Lazy-allocated so
+    /// zero-sized streams allocate nothing.
+    fn unpack_rle(
+        &self,
+        counters: &Counters,
+        layout: &Layout,
+        decompressor: &mut Decompressor,
+        scratch_bytes: &mut Vec<u8>,
+        planar: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        planar.clear();
         let raw_size = counters.rle_raw_size;
         if raw_size == 0 {
-            return Ok(planar);
+            return Ok(());
         }
         let size = counters.rle_uncompressed_size;
-        if size > layout.rle_buffer_size as u64 || raw_size > planar.len() as u64 {
+        let max_planar = layout.planar_size[Scheme::Rle as usize] as u64;
+        if size > layout.rle_buffer_size as u64 || raw_size > max_planar {
             return Err(Error::CorruptChunk);
         }
-        let mut rle = vec![0u8; size as usize];
-        match uncompress_buffer(self.rle, &mut rle) {
+        scratch_bytes.clear();
+        scratch_bytes.resize(size as usize, 0);
+        match uncompress_with(decompressor, self.rle, scratch_bytes) {
             Ok(made) if made as u64 == size => {}
             _ => return Err(Error::CorruptChunk),
         }
-        if rle_decompress(&mut planar[..raw_size as usize], &rle) as u64 != raw_size {
+        planar.resize(raw_size as usize, 0);
+        if crate::rle::decompress_prefix(&mut planar[..raw_size as usize], scratch_bytes) as u64
+            != raw_size
+        {
             return Err(Error::CorruptChunk);
-        }
-        Ok(planar)
-    }
-}
-
-/// A block's parts, decompressed.
-struct Unpacked {
-    unknown: Vec<u8>,
-    ac: Vec<u16>,
-    dc: Vec<u16>,
-    rle: Vec<u8>,
-}
-
-/// A block being decompressed, and what is known of its channels.
-struct Decoding<'a> {
-    channels: &'a [Channel<'a>],
-    width: usize,
-    lines: usize,
-    rows: LineLayout,
-    layout: &'a Layout,
-}
-
-impl Decoding<'_> {
-    /// Decodes every channel into `out`: the sets of red, green and blue first, from Y'CbCr,
-    /// then the others in order, each by its scheme.
-    fn decode(
-        &self,
-        out: &mut [u8],
-        unpacked: &Unpacked,
-        counters: &Counters,
-    ) -> Result<(), Error> {
-        let (width, lines, layout) = (self.width, self.lines, self.layout);
-        let mut decoder = lossy::Decoder::new(self.channels.len());
-        let mut packed = lossy::Packed {
-            ac: &unpacked.ac,
-            ac_at: 0,
-            ac_left: counters.ac_uncompressed_count,
-            dc: &unpacked.dc,
-            dc_at: 0,
-            dc_left: counters.dc_uncompressed_count,
-        };
-        let mut processed = vec![false; self.channels.len()];
-
-        for set in &layout.csc_sets {
-            if set
-                .iter()
-                .any(|&c| layout.compression[c] != Scheme::LossyDct)
-            {
-                return Err(Error::CorruptChunk);
-            }
-            let targets: Vec<lossy::Target> = set
-                .iter()
-                .map(|&c| lossy::Target {
-                    channel: c,
-                    rows: self.rows.rows(c),
-                    pixel_type: self.channels[c].pixel_type,
-                })
-                .collect();
-            let result = decoder.decode(out, &targets, &mut packed, true, width, lines);
-            for &c in set {
-                processed[c] = true;
-            }
-            result?;
-        }
-
-        for (c, channel) in self.channels.iter().enumerate() {
-            if processed[c] || width == 0 || lines == 0 {
-                continue;
-            }
-            let bpe = channel.bytes_per_element();
-            match layout.compression[c] {
-                Scheme::LossyDct => {
-                    let target = lossy::Target {
-                        channel: c,
-                        rows: self.rows.rows(c),
-                        pixel_type: channel.pixel_type,
-                    };
-                    let nonlinear = !channel.linear;
-                    decoder.decode(out, &[target], &mut packed, nonlinear, width, lines)?;
-                }
-                Scheme::Rle => {
-                    let plane = width * lines;
-                    let base = layout.planar_at[c];
-                    let mut end = [0usize; 4];
-                    for row in self.rows.rows(c) {
-                        for x in 0..width {
-                            for (byte, e) in end.iter_mut().enumerate().take(bpe) {
-                                out[row + x * bpe + byte] = unpacked.rle[base + byte * plane + *e];
-                                *e += 1;
-                            }
-                        }
-                    }
-                }
-                Scheme::Unknown => {
-                    let row_bytes = width * bpe;
-                    let mut at = layout.planar_at[c];
-                    for row in self.rows.rows(c) {
-                        // (A sanity check that the data lies within range.)
-                        let Some(source) = unpacked.unknown.get(at..at + row_bytes) else {
-                            return Err(Error::CorruptChunk);
-                        };
-                        out[row..row + row_bytes].copy_from_slice(source);
-                        at += row_bytes;
-                    }
-                }
-            }
         }
         Ok(())
     }
 }
 
+/// Decodes every channel into `out`: the sets of red, green and blue first, from Y'CbCr,
+/// then the others in order, each by its scheme.
+fn decode_channels<C: ChannelSpec>(
+    channels: &[C],
+    rows: &LineLayout,
+    layout: &Layout,
+    decoder: &mut lossy::Decoder,
+    unpacked: &Unpacked,
+    counters: &Counters,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    decoder.prepare(channels.len());
+    let mut packed = lossy::Packed {
+        ac: &unpacked.ac,
+        ac_at: 0,
+        ac_left: counters.ac_uncompressed_count,
+        dc: &unpacked.dc,
+        dc_at: 0,
+        dc_left: counters.dc_uncompressed_count,
+    };
+    let mut processed = vec![false; channels.len()];
+
+    for set in &layout.csc_sets {
+        if set
+            .iter()
+            .any(|&c| layout.compression[c] != Scheme::LossyDct)
+        {
+            return Err(Error::CorruptChunk);
+        }
+        let (cw, ch) = rows.channel_dims(channels, set[0]);
+        let result = if cw > 0 && ch > 0 {
+            let targets = set.map(|c| lossy::Target {
+                channel: c,
+                rows: rows.rows(c),
+                pixel_type: channels[c].pixel_type(),
+            });
+            decoder.decode(out, &targets, &mut packed, true, cw, ch)
+        } else {
+            Ok(())
+        };
+        for &c in set {
+            processed[c] = true;
+        }
+        result?;
+    }
+
+    for (c, channel) in channels.iter().enumerate() {
+        let (cw, ch) = rows.channel_dims(channels, c);
+        if processed[c] || cw == 0 || ch == 0 {
+            continue;
+        }
+        let bpe = channel.bytes_per_element();
+        match layout.compression[c] {
+            Scheme::LossyDct => {
+                let target = lossy::Target {
+                    channel: c,
+                    rows: rows.rows(c),
+                    pixel_type: channel.pixel_type(),
+                };
+                let nonlinear = !channel.linear();
+                decoder.decode(out, &[target], &mut packed, nonlinear, cw, ch)?;
+            }
+            Scheme::Rle => {
+                let plane = cw * ch;
+                let base = layout.planar_at[c];
+                let mut end = [0usize; 4];
+                for row in rows.rows(c) {
+                    for x in 0..cw {
+                        for (byte, e) in end.iter_mut().enumerate().take(bpe) {
+                            out[row + x * bpe + byte] = unpacked.rle[base + byte * plane + *e];
+                            *e += 1;
+                        }
+                    }
+                }
+            }
+            Scheme::Unknown => {
+                let row_bytes = cw * bpe;
+                let mut at = layout.planar_at[c];
+                for row in rows.rows(c) {
+                    // (A sanity check that the data lies within range.)
+                    let Some(source) = unpacked.unknown.get(at..at + row_bytes) else {
+                        return Err(Error::CorruptChunk);
+                    };
+                    out[row..row + row_bytes].copy_from_slice(source);
+                    at += row_bytes;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     fn block(
@@ -1271,7 +2043,15 @@ mod tests {
                 (x / 5 + y / 3) as u32
             }
         });
-        let packed = compress(&raw, &channels, 37, 32, 45.0, AcCompression::Huffman).unwrap();
+        let packed = compress(
+            &raw,
+            &channels,
+            37,
+            32,
+            DEFAULT_LEVEL,
+            AcCompression::Huffman,
+        )
+        .unwrap();
         assert!(packed.len() < raw.len() / 4);
         let mut out = vec![0u8; raw.len()];
         decompress(&packed, &channels, 37, 32, &mut out).unwrap();
@@ -1293,7 +2073,7 @@ mod tests {
             half(0.25 + (x + 2 * y + 9 * c) as f32 / 200.0)
         });
         for ac in [AcCompression::Huffman, AcCompression::Deflate] {
-            let packed = compress(&raw, &channels, 64, 40, 45.0, ac).unwrap();
+            let packed = compress(&raw, &channels, 64, 40, DEFAULT_LEVEL, ac).unwrap();
             assert!(packed.len() < raw.len() / 3);
             let mut out = vec![0u8; raw.len()];
             decompress(&packed, &channels, 64, 40, &mut out).unwrap();
@@ -1322,9 +2102,24 @@ mod tests {
         let raw = block(16, 16, &channels, |_, x, y| {
             (0.5 + (x * y) as f32 / 512.0).to_bits()
         });
-        let mut packed = compress(&raw, &channels, 16, 16, 45.0, AcCompression::Huffman).unwrap();
+        let mut packed = compress(
+            &raw,
+            &channels,
+            16,
+            16,
+            DEFAULT_LEVEL,
+            AcCompression::Huffman,
+        )
+        .unwrap();
         assert_eq!(
-            compress(&raw[1..], &channels, 16, 16, 45.0, AcCompression::Huffman),
+            compress(
+                &raw[1..],
+                &channels,
+                16,
+                16,
+                DEFAULT_LEVEL,
+                AcCompression::Huffman
+            ),
             Err(Error::InvalidArgument)
         );
         let mut out = vec![0u8; raw.len()];
@@ -1337,5 +2132,317 @@ mod tests {
             decompress(&packed, &channels, 16, 16, &mut out),
             Err(Error::BadChunkLeader)
         );
+    }
+
+    #[test]
+    fn decompress_validates_out_len_before_modifying_out() {
+        let channels = [Channel {
+            name: "Y",
+            pixel_type: PixelType::Half,
+            linear: false,
+        }];
+        let raw = block(8, 8, &channels, |_, _, _| 0x3c00);
+        let packed =
+            compress(&raw, &channels, 8, 8, DEFAULT_LEVEL, AcCompression::Huffman).unwrap();
+
+        // Smaller `out` previously panicked out-of-bounds; must return InvalidArgument
+        // without zeroing `out`.
+        let mut smaller = [0xaau8; 16];
+        assert_eq!(
+            decompress(&packed, &channels, 8, 8, &mut smaller),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(smaller, [0xaau8; 16]);
+
+        // Larger `out` must also return InvalidArgument without modifying `out`.
+        let mut larger = [0xbbu8; 200];
+        assert_eq!(
+            decompress(&packed, &channels, 8, 8, &mut larger),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(larger, [0xbbu8; 200]);
+
+        // `decompress_chunk` also validates `out.len()` even when `data.len() == out.len()`.
+        let mut bad_chunk_out = [0xccu8; 16];
+        assert_eq!(
+            decompress_chunk(&[0xdd; 16], &channels, 8, 8, &mut bad_chunk_out),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(bad_chunk_out, [0xccu8; 16]);
+    }
+
+    #[test]
+    fn dimension_overflow_and_i32_max_bounds_return_invalid_argument() {
+        let channels = [Channel {
+            name: "R",
+            pixel_type: PixelType::Float,
+            linear: false,
+        }];
+        let mut out = [];
+        for (w, h) in [
+            (MAX_DIM + 1, 1),
+            (1, MAX_DIM + 1),
+            (usize::MAX, 2),
+            (MAX_DIM, MAX_DIM),
+        ] {
+            assert_eq!(
+                compress(&[], &channels, w, h, DEFAULT_LEVEL, AcCompression::Huffman),
+                Err(Error::InvalidArgument)
+            );
+            assert_eq!(
+                decompress(&[], &channels, w, h, &mut out),
+                Err(Error::InvalidArgument)
+            );
+        }
+    }
+
+    #[test]
+    fn decompress_chunk_handles_incompressible_raw_fallback_and_context_reuse() {
+        // Tiny 1x1 Half channel: 2-byte `raw` cannot compress below 88-byte DWA header, so
+        // `compress` returns `raw` unchanged (`packed.len() == raw.len()`).
+        let channels = [Channel {
+            name: "Y",
+            pixel_type: PixelType::Half,
+            linear: true,
+        }];
+        let raw = 0x3c00u16.to_le_bytes();
+        let mut ctx = Context::new();
+        assert!(format!("{ctx:?}").contains("Context"));
+
+        let mut packed = Vec::new();
+        ctx.compress_into(
+            &raw,
+            &channels,
+            1,
+            1,
+            DEFAULT_LEVEL,
+            AcCompression::Huffman,
+            &mut packed,
+        )
+        .unwrap();
+        assert_eq!(packed.as_slice(), &raw);
+
+        // `decompress` rejects a raw 2-byte fallback chunk as CorruptChunk, whereas
+        // `decompress_chunk` copies it directly into `out`.
+        let mut out = [0u8; 2];
+        assert_eq!(
+            ctx.decompress(&packed, &channels, 1, 1, &mut out),
+            Err(Error::CorruptChunk)
+        );
+        ctx.decompress_chunk(&packed, &channels, 1, 1, &mut out)
+            .unwrap();
+        assert_eq!(out, raw);
+
+        // Reuse the same `Context` on a multi-stream compressible block and verify bit-identity
+        // with one-shot `compress` / `decompress_chunk`.
+        let multi_channels = [
+            Channel {
+                name: "A",
+                pixel_type: PixelType::Half,
+                linear: false,
+            },
+            Channel {
+                name: "B",
+                pixel_type: PixelType::Half,
+                linear: false,
+            },
+            Channel {
+                name: "G",
+                pixel_type: PixelType::Half,
+                linear: false,
+            },
+            Channel {
+                name: "R",
+                pixel_type: PixelType::Half,
+                linear: false,
+            },
+            Channel {
+                name: "Z",
+                pixel_type: PixelType::Float,
+                linear: false,
+            },
+        ];
+        for b in 0..4usize {
+            let block_raw = block(32, 16, &multi_channels, |c, x, y| {
+                if c == 4 {
+                    (1.0 + (x + y + b) as f32 * 0.05).to_bits()
+                } else {
+                    0x3800 + ((x * 3 + y * 5 + c * 7 + b) as u32 % 256)
+                }
+            });
+            let oneshot = compress(
+                &block_raw,
+                &multi_channels,
+                32,
+                16,
+                DEFAULT_LEVEL,
+                AcCompression::Huffman,
+            )
+            .unwrap();
+            ctx.compress_into(
+                &block_raw,
+                &multi_channels,
+                32,
+                16,
+                DEFAULT_LEVEL,
+                AcCompression::Huffman,
+                &mut packed,
+            )
+            .unwrap();
+            assert_eq!(packed, oneshot);
+
+            let mut out_ctx = vec![0u8; block_raw.len()];
+            let mut out_one = vec![0u8; block_raw.len()];
+            ctx.decompress_chunk(&packed, &multi_channels, 32, 16, &mut out_ctx)
+                .unwrap();
+            decompress_chunk(&oneshot, &multi_channels, 32, 16, &mut out_one).unwrap();
+            assert_eq!(out_ctx, out_one);
+        }
+    }
+
+    #[test]
+    fn subsampled_channels_round_trip_yc_420_and_mixed_schemes() {
+        let half_ch = |name| Channel {
+            name,
+            pixel_type: PixelType::Half,
+            linear: false,
+        };
+        // OpenEXR YC 4:2:0 layout (`BY` and `RY` at 2x2, `Y` and `A` at 1x1, `Z` at 2x2).
+        let channels = [
+            half_ch("A").with_sampling(1, 1),
+            half_ch("BY").with_sampling(2, 2),
+            half_ch("RY").with_sampling(2, 2),
+            SubsampledChannel::from(half_ch("Y")),
+            Channel {
+                name: "Z",
+                pixel_type: PixelType::Uint,
+                linear: false,
+            }
+            .with_sampling(2, 2),
+        ];
+
+        let (width, lines) = (32usize, 16usize);
+        let mut raw = Vec::new();
+        for y in 0..lines {
+            for (c, ch) in channels.iter().enumerate() {
+                if y % ch.y_samples != 0 {
+                    continue;
+                }
+                for x in 0..width.div_ceil(ch.x_samples) {
+                    match c {
+                        0 => raw.extend_from_slice(&0x3c00u16.to_le_bytes()),
+                        1..=3 => {
+                            let h = simd::float_to_half(0.3 + (x + y + c * 4) as f32 * 0.01);
+                            raw.extend_from_slice(&h.to_le_bytes());
+                        }
+                        _ => raw.extend_from_slice(&((x * 100 + y) as u32).to_le_bytes()),
+                    }
+                }
+            }
+        }
+
+        let packed = compress_subsampled(
+            &raw,
+            &channels,
+            width,
+            lines,
+            DEFAULT_LEVEL,
+            AcCompression::Huffman,
+        )
+        .unwrap();
+        assert!(packed.len() < raw.len());
+
+        let mut out = vec![0u8; raw.len()];
+        decompress_subsampled_chunk(&packed, &channels, width, lines, &mut out).unwrap();
+
+        let mut at = 0usize;
+        for y in 0..lines {
+            for (c, ch) in channels.iter().enumerate() {
+                if y % ch.y_samples != 0 {
+                    continue;
+                }
+                let row_bytes = width.div_ceil(ch.x_samples) * ch.pixel_type.bytes();
+                if c == 0 || c == 4 {
+                    assert_eq!(&out[at..at + row_bytes], &raw[at..at + row_bytes]);
+                } else {
+                    for (orig, dec) in raw[at..at + row_bytes]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(out[at..at + row_bytes].as_chunks::<2>().0)
+                    {
+                        let a = simd::half_to_float(u16::from_le_bytes(*orig));
+                        let b = simd::half_to_float(u16::from_le_bytes(*dec));
+                        assert!((a - b).abs() < 0.02, "{a} vs {b}");
+                    }
+                }
+                at += row_bytes;
+            }
+        }
+        assert_eq!(at, raw.len());
+        assert_eq!(
+            compress_subsampled(
+                &[],
+                &[half_ch("A").with_sampling(0, 1)],
+                8,
+                8,
+                DEFAULT_LEVEL,
+                AcCompression::Huffman,
+            ),
+            Err(Error::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn mismatched_rgb_subsampling_skips_csc_grouping() {
+        // When R has (1, 1) and G, B have (2, 2), they cannot be grouped into a single 8x8
+        // Y'CbCr CSC set; each channel is compressed at its own resolution by LossyDct.
+        let channels = [
+            Channel {
+                name: "B",
+                pixel_type: PixelType::Half,
+                linear: false,
+            }
+            .with_sampling(2, 2),
+            Channel {
+                name: "G",
+                pixel_type: PixelType::Half,
+                linear: false,
+            }
+            .with_sampling(2, 2),
+            Channel {
+                name: "R",
+                pixel_type: PixelType::Half,
+                linear: false,
+            }
+            .with_sampling(1, 1),
+        ];
+        let (width, lines) = (16usize, 16usize);
+        let mut raw = Vec::new();
+        for y in 0..lines {
+            for ch in &channels {
+                if y % ch.y_samples == 0 {
+                    for _ in 0..width.div_ceil(ch.x_samples) {
+                        raw.extend_from_slice(&simd::float_to_half(0.5).to_le_bytes());
+                    }
+                }
+            }
+        }
+        let packed = compress_subsampled(
+            &raw,
+            &channels,
+            width,
+            lines,
+            DEFAULT_LEVEL,
+            AcCompression::Huffman,
+        )
+        .unwrap();
+        let mut out = vec![0u8; raw.len()];
+        decompress_subsampled(&packed, &channels, width, lines, &mut out).unwrap();
+        for (orig, dec) in raw.as_chunks::<2>().0.iter().zip(out.as_chunks::<2>().0) {
+            let a = simd::half_to_float(u16::from_le_bytes(*orig));
+            let b = simd::half_to_float(u16::from_le_bytes(*dec));
+            assert!((a - b).abs() < 0.02);
+        }
     }
 }
