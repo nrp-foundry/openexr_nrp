@@ -534,8 +534,12 @@ int main (int argc, char** argv)
         fprintf (stderr, "unknown dump %s\n", what);
         return 2;
     }
+#if defined(__x86_64__) || defined(__i386__)
     __builtin_cpu_init ();
     if (!__builtin_cpu_supports ("avx") || !__builtin_cpu_supports ("f16c")) fprintf (stderr, "%s: this machine has no AVX and F16C: OpenEXRCore uses other code for DWA, which the port is not of\n", what);
+#else
+    fprintf (stderr, "%s: this machine is not x86: OpenEXRCore uses other code for DWA, which the port is not of\n", what);
+#endif
 
     uint64_t raw_total = 0, block_total = 0, stored = 0;
     for (long i = 0; i < count; ++i)
