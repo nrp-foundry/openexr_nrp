@@ -4,6 +4,7 @@
 
 ---
 
+- [Cargo features](#cargo-features)
 - [Blocks](#blocks)
 - [How channels are compressed](#how-channels-are-compressed)
 - [Compressing](#compressing)
@@ -12,6 +13,17 @@
 - [Core building-block codecs](#core-building-block-codecs)
 - [Correspondence with OpenEXRCore](#correspondence-with-openexrcore)
 - [Differences from OpenEXRCore](#differences-from-openexrcore)
+
+## Cargo features
+
+| Feature | Default | Description |
+|---|---|---|
+| `dwa` | Yes | Enables `openexr_nrp::dwa` (`DWAA` / `DWAB` block codecs and perceptual lookup tables) |
+
+Every build configuration is `#![no_std]` (`core` + `alloc`). Downstream crates that only need
+`half`, `rle`, `zip` (including raw predictor/interleave primitives), and `huf` can disable
+default features (`default-features = false`) to omit `dwa` and its embedded 256 KiB perceptual
+lookup tables.
 
 ## Blocks
 
@@ -121,12 +133,17 @@ decompress_subsampled_chunk(&yc_packed, &yc, 16, 16, &mut yc_out).unwrap();
 
 ## Core building-block codecs
 
-OpenEXRCore's stateless building-block codecs are also exposed directly:
+OpenEXRCore's stateless building-block codecs are always available (with or without `dwa`):
 
 - `openexr_nrp::half` (`half_to_float`, `float_to_half`, `f16c_to_float`, `f16c_to_half`)
 - `openexr_nrp::rle` (`compress`, `decompress` — OpenEXR signed PackBits RLE)
-- `openexr_nrp::zip` (`compress`, `decompress`, `deconstruct_bytes`, `reconstruct_bytes` —
-  OpenEXRCore even/odd byte-split + `+128` delta predictor + `libdeflate_nrp` level 4)
+- `openexr_nrp::zip`:
+  - `predict_and_interleave`, `encode_predictor_interleave`, `deinterleave_and_reconstruct`
+    (and `deconstruct_bytes` / `reconstruct_bytes`): OpenEXR's even/odd byte split and `+128`
+    delta predictor, usable standalone with `rle` or an external zlib coder such as
+    `miniz_nrp` in `tinyexr_nrp`.
+  - `compress` (`zip::DEFAULT_LEVEL` = `zip::Level::L4`), `compress_at_level` (`zip::Level::L0`
+    through `zip::Level::L12`), and `decompress`.
 - `openexr_nrp::huf` (`compress`, `decompress` — OpenEXR 16-bit PIZ/DWA Huffman coder)
 
 ```rust
@@ -135,12 +152,23 @@ use openexr_nrp::{float_to_half, half_to_float, huf, rle, zip};
 assert_eq!(half_to_float(float_to_half(1.5)), 1.5);
 
 let bytes = b"OpenEXR lossless building blocks! ".repeat(8);
-let rle_stream = rle::compress(&bytes);
-let mut rle_out = vec![0u8; bytes.len()];
-rle::decompress(&rle_stream, &mut rle_out).unwrap();
-assert_eq!(rle_out, bytes);
 
-let zip_stream = zip::compress(&bytes);
+// Raw predictor + byte-split primitives (zero-allocation into caller-provided slices).
+let mut predicted = vec![0u8; bytes.len()];
+zip::predict_and_interleave(&bytes, &mut predicted);
+assert_eq!(predicted, zip::encode_predictor_interleave(&bytes));
+let mut reconstructed = vec![0u8; bytes.len()];
+zip::deinterleave_and_reconstruct(&predicted, &mut reconstructed);
+assert_eq!(reconstructed, bytes);
+
+let rle_stream = rle::compress(&predicted);
+let mut rle_pred = vec![0u8; bytes.len()];
+rle::decompress(&rle_stream, &mut rle_pred).unwrap();
+zip::deinterleave_and_reconstruct(&rle_pred, &mut reconstructed);
+assert_eq!(reconstructed, bytes);
+
+// Default level 4 or any libdeflate_nrp level from 0 through 12.
+let zip_stream = zip::compress_at_level(&bytes, zip::Level::L12);
 let mut zip_out = vec![0u8; bytes.len()];
 zip::decompress(&zip_stream, &mut zip_out).unwrap();
 assert_eq!(zip_out, bytes);
@@ -161,7 +189,8 @@ assert_eq!(huf_out, symbols);
 | `exr_attr_chlist_entry_t` | `dwa::Channel` / `dwa::SubsampledChannel` |
 | `imath_half_to_float`, `imath_float_to_half`, F16C conversions | `half::{half_to_float, float_to_half, f16c_to_float, f16c_to_half}` |
 | `internal_rle_compress`, `internal_rle_decompress` | `rle::{compress, decompress}` |
-| `internal_exr_apply_zip`, `internal_exr_undo_zip` | `zip::{compress, decompress}` |
+| `internal_zip_deconstruct_bytes`, `internal_zip_reconstruct_bytes` | `zip::{predict_and_interleave, encode_predictor_interleave, deinterleave_and_reconstruct}` |
+| `internal_exr_apply_zip`, `internal_exr_undo_zip` | `zip::{compress, compress_at_level, decompress}` |
 | `internal_huf_compress`, `internal_huf_decompress` | `huf::{compress, decompress}` |
 | `EXR_PIXEL_UINT`, `EXR_PIXEL_HALF`, `EXR_PIXEL_FLOAT` | `PixelType::Uint`, `Half`, `Float` |
 | `STATIC_HUFFMAN`, `DEFLATE` | `AcCompression::Huffman`, `AcCompression::Deflate` |

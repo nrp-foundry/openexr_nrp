@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+
+- **Leaner builds and levels 10 to 12.** `dwa` is now a default feature, so crates that only
+  need `half`, `rle`, `zip` and `huf` can turn default features off. Added zero-allocation
+  `zip::predict_and_interleave` and `zip::deinterleave_and_reconstruct`, ZIP compression at
+  libdeflate_nrp levels 10 to 12, fixes in the RLE and ZIP codecs, and the `codecs` example.
+  Now uses libdeflate_nrp 0.4.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/openexr_nrp>.
+
 ## 0.3.0
 
 - **OpenEXRCore stateless codecs and channel subsampling.** Exposed OpenEXRCore's `half`
@@ -57,5 +71,5 @@
 
 ## 0.1.0
 
-- First release: the port of OpenEXRCore's DWAA and DWAB compressions, with its zlib streams, moved out of [rustbcx](https://github.com/OctoKeights/rustbcx), where
+- First release: the port of OpenEXRCore's DWAA and DWAB compressions, with its zlib streams, moved out of [rustbcx](https://github.com/nrp-foundry/rustbcx), where
   it was `rustbcx::dwa` and the OpenEXR side of `rustbcx::libdeflate`.

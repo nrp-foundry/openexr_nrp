@@ -118,6 +118,7 @@ pub fn decompress(compressed: &[u8], out: &mut [u8]) -> Result<(), Error> {
 
 /// `internal_rle_decompress`: the bytes made, or `0` for a stream that is truncated or does
 /// not fit in `out`.
+#[cfg(feature = "dwa")]
 pub(crate) fn decompress_prefix(out: &mut [u8], src: &[u8]) -> usize {
     let packsz = src.len();
     let outsz = out.len();

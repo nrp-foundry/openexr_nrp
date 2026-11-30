@@ -3,12 +3,15 @@
 
 use alloc::vec::Vec;
 
-use libdeflate_nrp::{Compressor, Decompressor, Level};
+#[cfg(any(feature = "dwa", test))]
+use libdeflate_nrp::Compressor;
+use libdeflate_nrp::{Decompressor, Level};
 
 use crate::Error;
 
 /// `exr_compress_max_buffer_size`: the room `exr_compress_buffer` is given, which is also
 /// enough for OpenEXRCore's Huffman coder's spare memory.
+#[cfg(any(feature = "dwa", test))]
 pub(crate) fn compress_max_buffer_size(in_bytes: usize) -> usize {
     let Some(mut r) = libdeflate_nrp::zlib_compress_bound(in_bytes).checked_add(9) else {
         return usize::MAX;
@@ -39,6 +42,7 @@ pub(crate) fn compress_buffer(level: Level, input: &[u8]) -> Vec<u8> {
 
 /// Appends `input` as a zlib stream at `level` to `out`, lazily initializing and reusing
 /// `compressor` across streams so multi-stream codecs do not reallocate matchfinder buffers.
+#[cfg(any(feature = "dwa", test))]
 pub(crate) fn compress_append(
     compressor: &mut Option<Compressor>,
     level: Level,
@@ -98,7 +102,9 @@ mod tests {
     fn levels_reusable_compressor_and_refusals() {
         let data = b"OpenEXR, OpenEXR, OpenEXR, and again OpenEXR".repeat(50);
         let stream = compress_buffer(Level::L9, &data);
+        let stream12 = compress_buffer(Level::L12, &data);
         assert!(stream.len() <= compress_max_buffer_size(data.len()));
+        assert!(stream12.len() <= stream.len());
         assert_ne!(compress_buffer(DEFAULT_LEVEL, &data), stream);
 
         let mut reusable = None;

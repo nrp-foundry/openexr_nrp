@@ -6,7 +6,7 @@
 
 ---
 
-openexr_nrp is a native `#![no_std]` Rust port of DWAA and DWAB, DreamWorks Animation's lossy
+`openexr_nrp` is a native `#![no_std]` Rust port of DWAA and DWAB, DreamWorks Animation's lossy
 compressions for `.exr` files, together with OpenEXRCore's stateless `half`, `rle`, `zip` and
 `huf` building-block codecs, as OpenEXRCore, the C core of
 [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) v3.5.4, implements them. It
@@ -22,12 +22,19 @@ blocks byte for byte as OpenEXRCore makes them on x86-64, whatever machine it ru
 - **Exact decompression.** Every block, intact or damaged, decompresses to what OpenEXRCore
   makes of it, or fails with the same error.
 
-- **Portable & `#![no_std]`.** Requires only `core` and `alloc`. The arithmetic OpenEXRCore
-  does with SIMD instructions is reproduced in plain Rust, so the blocks are the same on
-  every platform; OpenEXRCore's own differ on machines without AVX and F16C.
+- **Modular codecs & predictor primitives.** The `dwa` Cargo feature is enabled by default;
+  crates that only need `half`, `rle`, `zip` (including zero-allocation
+  `zip::predict_and_interleave` / `zip::deinterleave_and_reconstruct` and `libdeflate_nrp`
+  levels `0..=12`), and `huf` can disable default features (`default-features = false`).
 
-- **One dependency:** [libdeflate_nrp](https://github.com/OctoKeights/libdeflate_nrp), the
-  `#![no_std]` port of the libdeflate OpenEXR bundles. No C compiler, no build script.
+- **Portable & `#![no_std]`.** Requires only `core` and `alloc` (verified on 32-bit bare-metal
+  `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`). The arithmetic OpenEXRCore does with
+  SIMD instructions is reproduced in plain Rust, so the blocks are the same on every platform;
+  OpenEXRCore's own differ on machines without AVX and F16C.
+
+- **One dependency:** [libdeflate_nrp](https://github.com/nrp-foundry/libdeflate_nrp), the
+  `#![no_std]` port of the libdeflate OpenEXR bundles (supporting compression levels `0..=12`).
+  No C compiler, no build script.
 
 - **No `unsafe` code.** Enforced by `#![forbid(unsafe_code)]`.
 
@@ -35,7 +42,10 @@ blocks byte for byte as OpenEXRCore makes them on x86-64, whatever machine it ru
 
 ```toml
 [dependencies]
-openexr_nrp = "0.3"
+openexr_nrp = "0.4"
+
+# Or only `half`, `rle`, `zip`, and `huf` without `dwa` and its perceptual LUTs:
+# openexr_nrp = { version = "0.4", default-features = false }
 ```
 
 ## Quick start
@@ -71,12 +81,18 @@ let mut back = vec![0u8; raw.len()];
 decompress_chunk(&block, &channels, width, lines, &mut back).unwrap();
 ```
 
+Run the end-to-end codec tour (`half`, `rle`, `zip`, `huf`, and `dwa`) with:
+
+```sh
+cargo run --example codecs
+```
+
 ## Scope
 
 DWAA and DWAB blocks (including reusable `dwa::Context` state and per-channel subsampling)
 plus OpenEXRCore's stateless `half`, `rle`, `zip` and `huf` codecs. Reading and writing `.exr`
 container headers and chunk tables is outside this crate;
-[tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp) reads and writes `.exr` files
+[tinyexr_nrp](https://github.com/nrp-foundry/tinyexr_nrp) reads and writes `.exr` files
 through this crate.
 
 ## Licence
@@ -84,5 +100,5 @@ through this crate.
 BSD 3-Clause, as OpenEXR is; see [`LICENSE`](LICENSE), which keeps OpenEXR's copyright
 notice.
 
-Bug reports and contributions are welcome, above all any block that openexr_nrp compresses
+Bug reports and contributions are welcome, above all any block that `openexr_nrp` compresses
 or decompresses differently from OpenEXRCore.

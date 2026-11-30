@@ -1,16 +1,19 @@
 //! Integration tests covering bug fixes, `dwa::Context`, `dwa::decompress_chunk`,
 //! per-channel subsampling, and the public `half`, `rle`, `zip`, and `huf` codecs.
 
+#[cfg(feature = "dwa")]
+use openexr_nrp::Error;
+#[cfg(feature = "dwa")]
+use openexr_nrp::PixelType;
+#[cfg(feature = "dwa")]
 use openexr_nrp::dwa::{
     AcCompression, Channel, Context, DEFAULT_LEVEL, SubsampledChannel, compress,
     compress_subsampled, decompress, decompress_chunk, decompress_subsampled,
     decompress_subsampled_chunk,
 };
-use openexr_nrp::{
-    Error, PixelType, f16c_to_float, f16c_to_half, float_to_half, half, half_to_float, huf, rle,
-    zip,
-};
+use openexr_nrp::{f16c_to_float, f16c_to_half, float_to_half, half, half_to_float, huf, rle, zip};
 
+#[cfg(feature = "dwa")]
 #[test]
 fn linear_flag_applies_to_standalone_lossy_but_not_rgb_csc() {
     let (width, lines) = (16usize, 16usize);
@@ -101,6 +104,7 @@ fn linear_flag_applies_to_standalone_lossy_but_not_rgb_csc() {
     assert_eq!(packed_false, packed_true);
 }
 
+#[cfg(feature = "dwa")]
 #[test]
 fn zero_sized_streams_round_trip() {
     // Unknown-only block (`Z` channel): AC, DC, and RLE streams are all zero-sized.
@@ -123,6 +127,7 @@ fn zero_sized_streams_round_trip() {
     assert_eq!(z_chunk_out, z_raw);
 }
 
+#[cfg(feature = "dwa")]
 #[test]
 fn odd_subsampled_dimensions_and_fallback_round_trip() {
     // Non-multiple dimensions (37 x 19) with horizontal-only (4:2:2) and 4:2:0 subsampling via
@@ -237,26 +242,35 @@ fn public_building_block_codecs_interoperate() {
         assert_eq!(f16c_to_half(f), half::f16c_to_half(f));
     }
 
-    // OpenEXR `RLE_COMPRESSION` chunk pipeline: `zip::deconstruct_bytes` -> `rle::compress`
-    // -> `rle::decompress` -> `zip::reconstruct_bytes`.
+    // OpenEXR `RLE_COMPRESSION` chunk pipeline: `zip::predict_and_interleave` -> `rle::compress`
+    // -> `rle::decompress` -> `zip::deinterleave_and_reconstruct`.
     let scanline: Vec<u8> = (0..512u16)
         .flat_map(|i| (0x3c00u16 + (i / 16)).to_le_bytes())
         .collect();
-    let predicted = zip::deconstruct_bytes(&scanline);
+    let mut predicted = vec![0u8; scanline.len()];
+    zip::predict_and_interleave(&scanline, &mut predicted);
+    assert_eq!(predicted, zip::encode_predictor_interleave(&scanline));
+    assert_eq!(predicted, zip::deconstruct_bytes(&scanline));
     let rle_packed = rle::compress(&predicted);
     assert!(rle_packed.len() < scanline.len());
 
     let mut rle_unpacked = vec![0u8; scanline.len()];
     rle::decompress(&rle_packed, &mut rle_unpacked).unwrap();
     let mut reconstructed = vec![0u8; scanline.len()];
+    zip::deinterleave_and_reconstruct(&rle_unpacked, &mut reconstructed);
+    assert_eq!(reconstructed, scanline);
     zip::reconstruct_bytes(&mut rle_unpacked, &mut reconstructed).unwrap();
     assert_eq!(reconstructed, scanline);
 
-    // OpenEXR `ZIP` codec.
+    // OpenEXR `ZIP` codec (default level 4 and near-optimal level 12).
     let zip_packed = zip::compress(&scanline);
+    let zip_l12 = zip::compress_at_level(&scanline, zip::Level::L12);
     assert!(zip_packed.len() < scanline.len());
+    assert!(zip_l12.len() <= zip_packed.len());
     let mut zip_out = vec![0u8; scanline.len()];
     zip::decompress(&zip_packed, &mut zip_out).unwrap();
+    assert_eq!(zip_out, scanline);
+    zip::decompress(&zip_l12, &mut zip_out).unwrap();
     assert_eq!(zip_out, scanline);
 
     // OpenEXR 16-bit `HUF` codec.

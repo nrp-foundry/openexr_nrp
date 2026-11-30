@@ -2,24 +2,33 @@
 //! Rust: a native port of OpenEXRCore, the C core of
 //! [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) v3.5.4.
 //!
-//! - [`dwa`] compresses and decompresses DWAA and DWAB image blocks (including reusable
-//!   [`dwa::Context`] state, raw-chunk handling via [`dwa::decompress_chunk`], and per-channel
-//!   subsampling via [`dwa::SubsampledChannel`]). The blocks match OpenEXRCore's byte for byte
-//!   as produced on an x86-64 machine with AVX and F16C, on every target architecture; damaged
-//!   blocks decompress identically or fail with the [`Error`] OpenEXRCore reports.
+//! - [`dwa`] *(enabled by default via the `dwa` Cargo feature)* compresses and decompresses
+//!   DWAA and DWAB image blocks (including reusable [`dwa::Context`] state, raw-chunk handling
+//!   via [`dwa::decompress_chunk`], and per-channel subsampling via
+//!   [`dwa::SubsampledChannel`]). The blocks match OpenEXRCore's byte for byte as produced on
+//!   an x86-64 machine with AVX and F16C, on every target architecture; damaged blocks
+//!   decompress identically or fail with the [`Error`] OpenEXRCore reports.
 //! - [`half`] (and its root re-exports [`half_to_float`], [`float_to_half`], [`f16c_to_float`],
 //!   [`f16c_to_half`]) converts between IEEE 754 binary16 halves and `f32`.
 //! - [`rle`] implements OpenEXR's signed PackBits run-length coder (`internal_rle.c`).
-//! - [`zip`] implements OpenEXRCore's even/odd byte-split + `+128` delta predictor + zlib
-//!   level 4 block codec (`internal_zip.c`).
+//! - [`zip`] implements OpenEXRCore's even/odd byte-split + `+128` delta predictor primitives
+//!   ([`zip::predict_and_interleave`], [`zip::encode_predictor_interleave`],
+//!   [`zip::deinterleave_and_reconstruct`]) and zlib block codec (`internal_zip.c`, defaulting
+//!   to level 4 and supporting [`libdeflate_nrp`] levels `0..=12` via
+//!   [`zip::compress_at_level`]).
 //! - [`huf`] implements OpenEXR's 16-bit canonical Huffman + run-length coder (`internal_huf.c`,
 //!   used by `PIZ` and `DWAA`/`DWAB`).
 //!
+//! Downstream crates that only need `half`, `rle`, `zip`, and `huf` can disable default
+//! features (`default-features = false`) to omit `dwa` and its perceptual lookup tables.
+//!
 //! File framing and container I/O are outside this crate's scope;
-//! [tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp) reads and writes `.exr` files
+//! [tinyexr_nrp](https://github.com/nrp-foundry/tinyexr_nrp) reads and writes `.exr` files
 //! using these codecs.
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(not(feature = "dwa"), allow(rustdoc::broken_intra_doc_links))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -28,6 +37,8 @@ extern crate alloc;
 extern crate std;
 
 mod compression;
+#[cfg(feature = "dwa")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dwa")))]
 pub mod dwa;
 pub mod half;
 pub mod huf;
@@ -136,14 +147,19 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 /// The README's examples, compiled and run as doctests.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "dwa"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
 /// The Guide's examples, compiled and run as doctests.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "dwa"))]
 #[doc = include_str!("../docs/guide.md")]
 struct GuideDoctests;
+
+/// The Performance document's examples, compiled and run as doctests.
+#[cfg(all(doctest, feature = "dwa"))]
+#[doc = include_str!("../docs/performance.md")]
+struct PerformanceDoctests;
 
 #[cfg(test)]
 mod tests {

@@ -10,6 +10,8 @@
 //!
 //! `compare/compare.sh` runs the full comparison.
 
+#![cfg(feature = "dwa")]
+
 mod made_up;
 
 fn same(printed: &str, expected: &str) {
